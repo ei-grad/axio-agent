@@ -28,6 +28,7 @@ class Agent:
     last_iteration_message: Message | None = field(default=None)
     deferred_tool_sink: DeferredToolSink | None = field(default=None)
     provider_output_policy: ProviderOutputPolicy = field(default_factory=ProviderOutputPolicy)
+    max_output_continuations: int = field(default=3)
 ```
 
 `system`
@@ -84,6 +85,11 @@ class Agent:
   `Agent` when integrating such a transport. Rejected provider frames are
   never yielded or persisted, and tool execution output is not counted.
 
+`max_output_continuations`
+: How many turns in a row cut off at the output limit (`max_tokens`) are
+  continued before the run ends on that reason. Defaults to 3; `0` ends the run
+  at the first cut. See {ref}`the stop reason table <agent-stop-reasons>`.
+
 ## How the loop works
 
 ```{mermaid}
@@ -130,6 +136,7 @@ flowchart TD
 5. If `max_iterations` is exceeded, the loop emits `Error` and then a
    `SessionEndEvent` carrying `StopReason.error`.
 
+(agent-stop-reasons)=
 ## Stop reasons and how the loop ends
 
 The assistant turn is stored **before** the stop reason is examined, so a
@@ -141,6 +148,7 @@ produced.
 | `tool_use` | Dispatches the calls and iterates. |
 | `end_turn` | Ends with `SessionEndEvent(stop_reason=end_turn)`. |
 | `refusal` | Ends with `SessionEndEvent(stop_reason=refusal)`. Not an `Error`. |
+| `max_tokens` | **Continues** up to `max_output_continuations` times in a row, then ends like the row below. |
 | `max_tokens`, `context_window_exceeded`, `cancelled`, `unknown` | Ends with a `SessionEndEvent` preserving that reason. |
 | `repetition` | Stores the partial turn and ends with `SessionEndEvent(stop_reason=repetition)`. |
 | `pause_turn` | **Resumes**: the loop goes round again. |
@@ -153,11 +161,25 @@ indistinguishable from a broken connection. A caller then retries something
 that can never work. The decline itself reaches `run()` as the returned text.
 See {doc}`events`.
 
-`pause_turn` is the one reason that does not end the run. The provider stopped
-its own server-side tool loop and expects the assistant content back so it can
-finish. That content was appended a line earlier, so going round again *is* the
-resume. The resume takes the same code path as any other iteration, bounded by
-the same `max_iterations`.
+`pause_turn` always resumes. The provider stopped its own server-side tool loop
+and expects the assistant content back so it can finish. That content was
+appended a line earlier, so going round again *is* the resume. The resume takes
+the same code path as any other iteration, bounded by the same
+`max_iterations`.
+
+`max_tokens` resumes too, a bounded number of times. The cut-off turn is
+stored, followed by a user message (provenance source `output-limit`) asking
+the model to continue where it stopped. A user message rather than a trailing
+assistant one, because several endpoints refuse an assistant prefill from a
+reasoning model. When the cut fell inside reasoning, that message quotes the
+reasoning back, up to its last 24 000 characters: chat-completions has no field
+for it and chat templates drop it, so the model would otherwise start the same
+reasoning over and be cut off again. A call cut off mid-arguments is not run;
+its error result asks for the call again, and no separate message is added,
+because Anthropic wants the message after a call to open with its
+`tool_result` blocks. After
+`max_output_continuations` cuts in a row the run ends on `max_tokens`. Any
+other stop reason resets the count.
 
 The final wildcard covers `error` and any member added to `StopReason` later.
 It is there on purpose: an unhandled reason must terminate the run instead of

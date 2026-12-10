@@ -499,8 +499,9 @@ are not. A transport written against the old four maps a decline onto `error` or
   deliberately not an error. Reported as an error, it leaves the caller unable to tell a decline
   from a broken connection. The caller then retries something that can never work.
 - `pause_turn` — the provider stopped its own server-side tool loop. It expects the assistant
-  content back so it can finish. This is the one reason that does not end the run. The agent appends
-  the turn and goes round again, which *is* the resume. Anthropic publishes it.
+  content back so it can finish. It always resumes the run. The agent appends the turn and goes
+  round again, which *is* the resume. Anthropic publishes it. (`max_tokens` also resumes, a bounded
+  number of times; see `Agent.max_output_continuations`.)
 - `context_window_exceeded` — the conversation outgrew the window. Truncated, like `max_tokens`.
   Only Anthropic publishes a reason that maps here.
 - `cancelled` — the caller or the provider stopped the turn early. Only the Responses map has one.

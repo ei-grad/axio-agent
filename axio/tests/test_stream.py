@@ -124,7 +124,7 @@ async def test_a_truncated_answer_is_returned_and_reported(caplog: pytest.LogCap
     # A `str` has nowhere to put the reason, so the answer comes back as it is and the run says
     # what it was. Silent, a truncated answer reads exactly like one the model finished.
     transport = StubTransport([[TextDelta(0, "half an ans"), IterationEnd(1, StopReason.max_tokens, Usage(1, 1))]])
-    agent = Agent(system="", transport=transport)
+    agent = Agent(system="", transport=transport, max_output_continuations=0)
 
     with caplog.at_level(logging.WARNING, logger="axio.stream"):
         said = await agent.run("go", MemoryContextStore())

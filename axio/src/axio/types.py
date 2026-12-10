@@ -18,20 +18,22 @@ logger = logging.getLogger(__name__)
 class StopReason(StrEnum):
     """Why the provider stopped generating.
 
-    Anything that is not ``tool_use`` or ``pause_turn`` ends the run. See the match in
-    ``Agent._run_loop``, whose wildcard keeps a member added here from falling through into
-    another paid iteration.
+    Anything that is not ``tool_use``, ``pause_turn`` or a continued ``max_tokens`` ends the run.
+    See the match in ``Agent._run_loop``, whose wildcard keeps a member added here from falling
+    through into another paid iteration.
     """
 
     end_turn = "end_turn"
     tool_use = "tool_use"
+    #: The output limit cut the turn off. The agent continues it up to
+    #: ``Agent.max_output_continuations`` times in a row, then ends the run on it.
     max_tokens = "max_tokens"
     error = "error"
     #: The model declined, or the provider blocked the turn. Not an error: the same prompt sent
     #: again will be declined again.
     refusal = "refusal"
     #: A server-side tool loop reached its iteration limit. Resumable: the provider expects the
-    #: assistant content back so it can finish. This is the one reason that does not end the run.
+    #: assistant content back so it can finish. Always resumes the run.
     pause_turn = "pause_turn"
     #: The conversation outgrew the model's window. Truncated, like ``max_tokens``.
     context_window_exceeded = "context_window_exceeded"

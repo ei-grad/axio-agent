@@ -43,7 +43,7 @@ from axio.messages import (
     Message,
     input_provenance_header,
 )
-from axio.testing import StubTransport, assert_stream_contract, make_echo_tool
+from axio.testing import StubTransport, assert_stream_contract, make_echo_tool, make_text_response
 from axio.tool import Tool
 from axio.types import StopReason, Usage
 from axio_sse import Event, UnknownEvent
@@ -956,7 +956,8 @@ async def test_a_refused_call_reaches_the_next_request_with_its_reason() -> None
                 ToolUseStart(index=0, tool_use_id="call_1", name="echo"),
                 ToolInputDelta(index=0, tool_use_id="call_1", partial_json='{"msg":"x"}'),
                 IterationEnd(1, StopReason.max_tokens, Usage(1, 1)),
-            ]
+            ],
+            make_text_response("done"),
         ]
     )
     context = MemoryContextStore()
@@ -971,6 +972,11 @@ async def test_a_refused_call_reaches_the_next_request_with_its_reason() -> None
     assert [p["tool_use_id"] for p in results] == ["call_1"], "the API refuses a call nothing answered"
     assert results[0]["is_error"] is True
     assert "max_tokens" in results[0]["content"], "the reason is what the model reads to know why"
+    # The cut-off turn is continued. The message after the call must open with its tool_result,
+    # so the request to retry rides inside the result rather than as text beside it.
+    after_call = next(i for i, m in enumerate(request) if any(p.get("type") == "tool_use" for p in m["content"])) + 1
+    assert [p["type"] for p in request[after_call]["content"]] == ["tool_result"]
+    assert "output token limit" in results[0]["content"]
 
 
 class TestABlockTheApiRanItselfSurvivesTheTurn:

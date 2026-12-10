@@ -755,7 +755,7 @@ class TestStopReasonGuard:
         assert transport._call_count == 1
 
     async def test_a_paused_turn_is_resumed_rather_than_ended(self) -> None:
-        # The one reason that does not end the run: the provider stopped its own tool loop and
+        # A reason that does not end the run: the provider stopped its own tool loop and
         # expects the assistant content back so it can finish.
         transport = StubTransport(
             [
@@ -1215,6 +1215,144 @@ class TestATruncatedTurnDoesNotAct:
 
     async def test_a_finished_turn_still_runs_its_call(self) -> None:
         assert await self._dispatched(StopReason.tool_use) == ["1000"]
+
+
+def _continuation_requests(transport: CapturingTransport) -> list[Message]:
+    """The message each follow-up request ended with."""
+    return [call[-1] for call in transport.calls[1:]]
+
+
+def _text(message: Message) -> str:
+    return "".join(b.text for b in message.content if isinstance(b, TextBlock))
+
+
+class TestATruncatedTurnIsContinued:
+    """A turn cut off at the output limit goes round again instead of ending the run."""
+
+    async def test_cut_off_text_is_continued_and_the_answer_completed(self) -> None:
+        transport = CapturingTransport(
+            [
+                [TextDelta(0, "half an "), IterationEnd(1, StopReason.max_tokens, Usage(10, 5))],
+                [TextDelta(0, "answer"), IterationEnd(1, StopReason.end_turn, Usage(20, 2))],
+            ]
+        )
+        context = MemoryContextStore()
+        agent = Agent(system="", transport=transport)
+
+        events = [event async for event in agent.run_stream("go", context)]
+
+        assert len(transport.calls) == 2
+        assert [e.stop_reason for e in events if isinstance(e, SessionEndEvent)] == [StopReason.end_turn]
+        assert not [e for e in events if isinstance(e, Error)]
+        assert "".join(e.delta for e in events if isinstance(e, TextDelta)) == "half an answer"
+        (notice,) = _continuation_requests(transport)
+        assert notice.role == "user"
+        assert notice.provenance is not None and not notice.provenance.human_authored
+        assert "output token limit" in _text(notice)
+        sent = transport.calls[1]
+        assert sent[-2].role == "assistant" and _text(sent[-2]) == "half an "
+
+    async def test_reasoning_cut_off_before_any_answer_is_handed_back_visibly(self) -> None:
+        # Chat-completions has no field for earlier reasoning and llama.cpp templates drop it, so
+        # without this the model restarts the same reasoning and is cut off again.
+        transport = CapturingTransport(
+            [
+                [ReasoningDelta(0, "step one, step two"), IterationEnd(1, StopReason.max_tokens, Usage(10, 5))],
+                [TextDelta(0, "done"), IterationEnd(1, StopReason.end_turn, Usage(20, 2))],
+            ]
+        )
+        context = MemoryContextStore()
+        agent = Agent(system="", transport=transport)
+
+        assert await agent.run("go", context) == "done"
+
+        (notice,) = _continuation_requests(transport)
+        assert "step one, step two" in _text(notice)
+        stored = await context.get_history()
+        assert [b.text for b in stored[1].content if isinstance(b, ReasoningBlock)] == ["step one, step two"]
+
+    async def test_long_reasoning_is_handed_back_bounded_with_its_end(self) -> None:
+        reasoning = "early thought. " * 10_000 + "THE LATEST THOUGHT"
+        transport = CapturingTransport(
+            [
+                [ReasoningDelta(0, reasoning), IterationEnd(1, StopReason.max_tokens, Usage(10, 5))],
+                make_text_response("done"),
+            ]
+        )
+        agent = Agent(system="", transport=transport)
+
+        await agent.run("go", MemoryContextStore())
+
+        notice = _text(_continuation_requests(transport)[0])
+        assert "THE LATEST THOUGHT" in notice
+        assert len(notice) < len(reasoning) // 2
+        assert "omitted" in notice
+
+    async def test_a_call_cut_off_mid_arguments_is_refused_and_the_model_asked_to_retry(self) -> None:
+        ran: list[str] = []
+
+        async def wire(amount: str = "") -> str:
+            ran.append(amount)
+            return "sent"
+
+        transport = CapturingTransport(
+            [
+                [
+                    ToolUseStart(0, "c1", "wire"),
+                    ToolInputDelta(0, "c1", '{"amount": "10'),
+                    IterationEnd(1, StopReason.max_tokens, Usage(1, 1)),
+                ],
+                make_text_response("done"),
+            ]
+        )
+        tool: Tool[Any] = Tool(name="wire", description="send money", handler=wire)
+        agent = Agent(system="", tools=[tool], transport=transport)
+
+        events = [event async for event in agent.run_stream("go", MemoryContextStore())]
+
+        assert ran == []
+        assert [e.stop_reason for e in events if isinstance(e, SessionEndEvent)] == [StopReason.end_turn]
+        (answer,) = _continuation_requests(transport)
+        # Only the result, which says what happened: text beside a tool_result in the message
+        # after the call breaks Anthropic's ordering rule.
+        (result,) = answer.content
+        assert isinstance(result, ToolResultBlock) and result.tool_use_id == "c1" and result.is_error
+        assert "output token limit" in str(result.content)
+
+    async def test_continuations_are_bounded(self) -> None:
+        transport = CapturingTransport(
+            [[TextDelta(0, "more "), IterationEnd(1, StopReason.max_tokens, Usage(1, 1))]],
+        )
+        agent = Agent(system="", transport=transport, max_output_continuations=2, max_iterations=50)
+
+        events = [event async for event in agent.run_stream("go", MemoryContextStore())]
+
+        assert len(transport.calls) == 3
+        assert [e.stop_reason for e in events if isinstance(e, SessionEndEvent)] == [StopReason.max_tokens]
+        assert not [e for e in events if isinstance(e, Error)]
+
+    async def test_the_bound_counts_consecutive_cuts_only(self) -> None:
+        cut: list[StreamEvent] = [TextDelta(0, "part "), IterationEnd(1, StopReason.max_tokens, Usage(1, 1))]
+        transport = CapturingTransport(
+            [cut, make_tool_use_response("echo", "c1", {"msg": "x"}), cut, make_text_response("done")]
+        )
+        agent = Agent(system="", tools=[make_echo_tool()], transport=transport, max_output_continuations=1)
+
+        events = [event async for event in agent.run_stream("go", MemoryContextStore())]
+
+        assert len(transport.calls) == 4
+        assert [e.stop_reason for e in events if isinstance(e, SessionEndEvent)] == [StopReason.end_turn]
+
+    async def test_zero_continuations_ends_the_run_on_the_first_cut(self) -> None:
+        transport = CapturingTransport(
+            [[TextDelta(0, "half"), IterationEnd(1, StopReason.max_tokens, Usage(1, 1))], make_text_response()]
+        )
+        agent = Agent(system="", transport=transport, max_output_continuations=0)
+
+        events = [event async for event in agent.run_stream("go", MemoryContextStore())]
+
+        assert len(transport.calls) == 1
+        assert [e.stop_reason for e in events if isinstance(e, SessionEndEvent)] == [StopReason.max_tokens]
 
 
 class TestWhereOneTextBlockEnds:

@@ -221,6 +221,43 @@ _DISPATCH = frozenset(
 #: Sent after a tool returns media. Gemini otherwise ends the turn in about twenty tokens.
 _MEDIA_NUDGE = "You now have the media file above in your context. Proceed."
 
+#: How much of a cut-off turn's reasoning is handed back, from its end.
+_CONTINUED_REASONING_CHARS = 24_000
+
+_OUTPUT_LIMIT_PROVENANCE = InputProvenance(human_authored=False, source="output-limit", author="axio")
+
+#: Added to the result of a call the output limit cut off mid-arguments, when the turn is continued.
+_CUT_OFF_CALL = (
+    "Your response was cut off at the output token limit while writing this call. Make the call"
+    " again in full. If its arguments are large, split the work into several smaller calls."
+)
+
+
+def _continuation_notice(content: list[TurnBlock]) -> str:
+    """What the model is told after the output limit cut its turn off without a call in it.
+
+    Reasoning is quoted back because chat-completions has no field for it and chat templates drop
+    it before a user message. Without it the model starts the same reasoning over and is cut off
+    at the same place again.
+    """
+    last = next((b for b in reversed(content) if isinstance(b, TextBlock | ReasoningBlock)), None)
+    if isinstance(last, ReasoningBlock):
+        reasoning = "".join(b.text for b in content if isinstance(b, ReasoningBlock))
+        if len(reasoning) > _CONTINUED_REASONING_CHARS:
+            omitted = len(reasoning) - _CONTINUED_REASONING_CHARS
+            reasoning = f"[... {omitted} earlier characters omitted ...]\n" + reasoning[-_CONTINUED_REASONING_CHARS:]
+        return (
+            "[Your previous response was cut off at the output token limit while you were still reasoning,"
+            " before you answered or called a tool. Your reasoning so far is below, because it may not"
+            " otherwise be visible to you. Continue from where it stops instead of starting over, keep"
+            " the rest of the reasoning short, and then act.]\n"
+            f"<previous_reasoning>\n{reasoning}\n</previous_reasoning>"
+        )
+    return (
+        "[Your previous response was cut off at the output token limit. Continue exactly where it"
+        " stopped, without repeating what you already wrote.]"
+    )
+
 
 def _malformed_results(blocks: list[ToolUseBlock], malformed: set[str]) -> list[ToolResultBlock]:
     """What a call whose arguments would not parse gets back instead of a run."""
@@ -345,10 +382,15 @@ class Agent:
     deferred_tool_sink: DeferredToolSink | None = field(default=None)
     before_next_provider_request: Callable[[], Awaitable[None]] | None = field(default=None)
     provider_output_policy: ProviderOutputPolicy = field(default_factory=ProviderOutputPolicy)
+    #: How many turns in a row cut off at the output limit (``max_tokens``) are continued before
+    #: the run ends on that reason. 0 ends the run at the first cut.
+    max_output_continuations: int = field(default=3)
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider_output_policy, ProviderOutputPolicy):
             raise TypeError("provider_output_policy must be a ProviderOutputPolicy")
+        if self.max_output_continuations < 0:
+            raise ValueError("max_output_continuations must be >= 0")
 
     def copy(self, **overrides: Any) -> Self:
         """Return a new Agent with *overrides* applied."""
@@ -1023,6 +1065,7 @@ class Agent:
     ) -> AsyncGenerator[StreamEvent, None]:
         total_usage = Usage(0, 0)
         session_end_emitted = False
+        cut_off_in_a_row = 0
         owner = notify.current_owner()
         await context.append_many(list(initial_messages))
         if on_input_committed is not None:
@@ -1120,12 +1163,14 @@ class Agent:
                     session_end_emitted = True
                     return
 
+                cut_off_in_a_row = cut_off_in_a_row + 1 if stop_reason == StopReason.max_tokens else 0
+                continuing = 0 < cut_off_in_a_row <= self.max_output_continuations
                 tool_blocks = [b for b in content if isinstance(b, ToolUseBlock)]
 
                 refused: list[ToolResultBlock] = []
                 by_id: dict[str, ToolUseBlock] = {}
                 if tool_blocks and stop_reason not in _DISPATCH:
-                    # The run ends immediately after this regardless.
+                    # The run ends after this unless a cut-off turn is being continued.
                     logger.warning(
                         "Not dispatching %d tool(s): the turn ended with stop_reason=%s",
                         len(tool_blocks),
@@ -1135,6 +1180,10 @@ class Agent:
                     # not run: a stored call with no result is refused by the provider next, and a
                     # call with neither leaves the model no way to know it was ever attempted.
                     refused = _refused_results(tool_blocks, stop_reason)
+                    if continuing:
+                        # Inside the result rather than as text beside it: in the message after a
+                        # call, Anthropic wants the tool_result blocks before any text.
+                        refused = [replace(r, content=f"{r.content} {_CUT_OFF_CALL}") for r in refused]
                     by_id = {b.id: b for b in tool_blocks}
                     tool_blocks = []
 
@@ -1162,6 +1211,15 @@ class Agent:
                     # no result for them shows a call that never resolves.
                     for event in _result_events(refused, by_id):
                         yield event
+                elif continuing:
+                    # A user message rather than the bare assistant turn: a trailing assistant
+                    # message is a prefill, which reasoning models on several endpoints refuse.
+                    notice = Message(
+                        role="user",
+                        content=[TextBlock(text=_continuation_notice(content))],
+                        provenance=_OUTPUT_LIMIT_PROVENANCE,
+                    )
+                    await context.append_many([Message(role="assistant", content=list(content)), notice])
                 else:
                     await self._append(context, Message(role="assistant", content=list(content)))
 
@@ -1178,6 +1236,13 @@ class Agent:
                         yield SessionEndEvent(stop_reason=StopReason.end_turn, total_usage=total_usage)
                         session_end_emitted = True
                         return
+                    case StopReason.max_tokens if continuing:
+                        logger.warning(
+                            "The output limit cut the turn off; continuing (%d of %d in a row)",
+                            cut_off_in_a_row,
+                            self.max_output_continuations,
+                        )
+                        continue
                     case (
                         StopReason.refusal
                         | StopReason.cancelled
@@ -1187,6 +1252,11 @@ class Agent:
                     ):
                         # Terminal, and none of them the transport breaking. Reported as an error, a
                         # caller retries what can never work.
+                        if stop_reason == StopReason.max_tokens and self.max_output_continuations:
+                            logger.warning(
+                                "The output limit cut off %d turns in a row; ending the run",
+                                cut_off_in_a_row,
+                            )
                         logger.info("Ending on %s: total_usage=%s", stop_reason, total_usage)
                         yield SessionEndEvent(stop_reason=stop_reason, total_usage=total_usage)
                         session_end_emitted = True

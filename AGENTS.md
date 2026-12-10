@@ -147,7 +147,7 @@ class StopReason(StrEnum):
     cancelled = "cancelled"                            # Stopped before it finished
 ```
 
-`refusal` is terminal and deliberately not an error. The same prompt sent again is declined again. A caller told "error" cannot tell a decline from a broken connection. `pause_turn` is the only reason that does not end the run.
+`refusal` is terminal and deliberately not an error. The same prompt sent again is declined again. A caller told "error" cannot tell a decline from a broken connection. `pause_turn` always resumes the run, and `max_tokens` resumes it up to `Agent.max_output_continuations` times in a row.
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -385,6 +385,7 @@ class Agent:
     deferred_tool_sink: DeferredToolSink | None = None
     before_next_provider_request: Callable[[], Awaitable[None]] | None = None
     provider_output_policy: ProviderOutputPolicy = field(default_factory=ProviderOutputPolicy)
+    max_output_continuations: int = 3
 ```
 
 Public API:
@@ -419,6 +420,7 @@ The batch APIs deep-copy their input and call `ContextStore.append_many()` once.
 4. Otherwise append the assistant message - **on every path, before the match** - and branch on `stop_reason`:
    - `end_turn` → `SessionEndEvent(end_turn)`, return
    - `refusal` → `SessionEndEvent(refusal)`, return. Terminal, and deliberately not an error
+   - `max_tokens` → `continue`, up to `max_output_continuations` cuts in a row. The turn is stored with a user message (`source="output-limit"`) asking the model to go on; when the cut fell inside reasoning it quotes that reasoning back (last 24 000 chars), because chat-completions drops reasoning on replay and the model would restart it. A refused half-written call gets the request to retry inside its error result instead, because the message after a call must open with its `tool_result` blocks. Past the bound, it ends like the next line
    - `max_tokens`, `context_window_exceeded`, `cancelled`, `unknown` → preserve that reason in `SessionEndEvent`, return
    - `pause_turn` → `continue`. The provider stopped its own tool loop and expects the assistant content back. That content was just appended, so going round again *is* the resume. Bounded by `max_iterations` like any other iteration
    - `case _` → `Error(RuntimeError(...))` then `SessionEndEvent(error)`, return. The wildcard is on purpose. Named one by one, a reason added later matches nothing and falls out of the match. The model is then re-prompted with unchanged history until `max_iterations`, and the caller pays for every one of those turns

@@ -560,7 +560,7 @@ class TestRefusedDispatch:
             ]
         )
         context = MemoryContextStore()
-        agent = Agent(system="test", tools=[tool], transport=transport)
+        agent = Agent(system="test", tools=[tool], transport=transport, max_output_continuations=0)
         events = [e async for e in agent.run_stream("go", context)]
 
         assert ran == [], "a turn that does not vouch for its calls must not run them"
