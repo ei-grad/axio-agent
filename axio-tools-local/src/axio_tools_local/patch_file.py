@@ -15,8 +15,10 @@ from axio.diff import (
 )
 from axio.exceptions import HandlerError
 from axio.field import Field, StrictStr
+from axio.tool_access import file_access, tool_access
 
 
+@tool_access(file_access("write", "path"))
 async def patch_file(
     path: StrictStr,
     from_line: Annotated[int, Field(description=PATCH_FROM_LINE_DESCRIPTION)],

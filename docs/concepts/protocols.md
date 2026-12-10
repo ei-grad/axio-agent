@@ -64,9 +64,11 @@ Available transports (each in its own installable package):
 | `AnthropicTransport` | `axio-transport-anthropic` | Anthropic Claude models |
 | `OpenAITransport` | `axio-transport-openai` | Official OpenAI Responses API |
 | `ChatCompletionsTransport` | `axio-transport-openai` | OpenAI-compatible Chat Completions APIs |
+| `ChatGPTTransport` | `axio-transport-openai` | ChatGPT subscription through public Responses, with an explicit account session |
 | `GoogleTransport` | `axio-transport-google` | Gemini Developer API |
-| `VertexAITransport` | `axio-transport-google` | Gemini and Anthropic on Vertex AI |
-| `CodexTransport` | `axio-transport-codex` | ChatGPT via OAuth |
+| `axio_transport_google.VertexAITransport` | `axio-transport-google` | Gemini on Vertex AI |
+| `axio_transport_anthropic.VertexAITransport` | `axio-transport-anthropic` | Anthropic Claude on Vertex AI |
+| `CodexTransport` | `axio-transport-codex` | Codex OAuth through the ChatGPT backend |
 
 `OpenAITransport` speaks two endpoints. Its `api` field picks between them, and
 defaults to `"responses"` (`/v1/responses`). The OpenAI-compatible subclasses -
@@ -75,6 +77,11 @@ defaults to `"responses"` (`/v1/responses`). The OpenAI-compatible subclasses -
 
 The core `axio` package does not bundle any transport implementation. Install
 the appropriate package for your model provider.
+
+Use `axio.transport.discover_transports()` to select an installed provider by
+entry-point name from your own application. The core adapter opens the transport
+and applies provider-specific model selection. See
+{doc}`../guides/choosing-transports` for a complete example and resource lifetimes.
 
 Every shipped transport reads its `text/event-stream` response through
 `axio-sse` rather than parsing SSE by hand. `axio-transport-openai` and
@@ -123,6 +130,7 @@ class MyContextStore(ContextStore):
     #   get_context_tokens()               - returns (0, 0) by default
     #   add_context_tokens(input, output)  - increments via get/set above
     #   list_sessions()     - returns a single SessionInfo for the current session
+
 
 store = MyContextStore()
 assert store.session_id  # auto-generated UUID hex
@@ -241,8 +249,35 @@ async def example():
 ```
 
 **Implementation status**: implemented by
+{class}`~axio_transport_openai.ChatGPTImageTransport` and
+{class}`~axio_transport_openai.ChatGPTTransport`, and by
 {class}`~axio_transport_google.GoogleTransport`, which declares
 `CompletionTransport`, `ImageGenTransport` and `VideoGenTransport` together.
+
+### ImageEditTransport
+
+Edits existing images according to a prompt. This is separate from drawing from
+text (`ImageGenTransport`) and understanding images (`Capability.vision`). Models
+advertise editing with `Capability.image_editing`.
+
+<!-- name: test_image_edit_transport_protocol -->
+```python
+from axio.blocks import ImageBlock
+from axio.transport import ImageEditTransport
+
+
+async def edit(transport: ImageEditTransport, source: ImageBlock) -> list[bytes]:
+    return await transport.edit_images("Change the background to blue", images=[source])
+```
+
+The signature is `edit_images(prompt, *, images, mask=None, model=None, n=1)`.
+`images` is a required `list[ImageBlock]`; `mask`, when supported, is an `ImageBlock`.
+Implementations reject unsupported masks rather than ignoring them. Format and
+count limits belong to the provider. Results are complete image bytes, as with
+`ImageGenTransport`.
+
+Implemented by `ChatGPTImageTransport` and `ChatGPTTransport`. The native ChatGPT
+route currently supports PNG/JPEG/WebP sources, one output, and no mask.
 
 ### VideoGenTransport
 
@@ -339,8 +374,7 @@ async def example():
 
     transport: TTSTransport = ...  # your implementation
     audio_chunks = [
-        chunk
-        async for chunk in transport.synthesize("Hello world", voice="alloy")
+        chunk async for chunk in transport.synthesize("Hello world", voice="alloy")
     ]
     audio_data = b"".join(audio_chunks)
     assert isinstance(audio_data, bytes)
@@ -487,8 +521,24 @@ signals end-of-utterance for manual voice-activity detection. It is a no-op
 under server VAD.
 
 A session yields the realtime events described in {doc}`events` -
-`AudioOutputDelta`, `TranscriptDelta`, `SpeechStarted`, `SpeechStopped`,
+`AudioOutputDelta`, `AudioOutputEnd`, `TranscriptDelta`, `TranscriptFinal`, `SpeechStarted`, `SpeechStopped`,
 `TurnComplete` - alongside the ordinary content events.
+
+`RealtimePlaybackControl` is an optional, runtime-checkable session protocol with
+`truncate(item_id, audio_end_ms, *, content_index=0)`. After interrupting generation
+and clearing local playback, use the duration actually played for that content part
+to reconcile server context. `RealtimeAgent.truncate()` checks this capability and
+raises `NotImplementedError` if unavailable. Existing sessions do not need to
+implement it. See the {doc}`OpenAI package example <../packages/axio-transport-openai>`
+for multimodal input, readiness and transcript collection.
+
+`RealtimeToolBatch` optionally adds `send_tool_results(list[RealtimeToolResponse])`
+to a session. Each immutable response contains `tool_use_id`, `name` and `content`
+(a string or list of content blocks). The agent executes a turn's tools
+concurrently, then uses this capability to deliver all results and resume once.
+Without it, the original individual-result API remains in use. OpenAI implements
+the batch capability. Unknown providers do not need to implement either optional
+capability to remain compatible.
 
 **Implementation status**: implemented by `OpenAIRealtimeTransport`
 (`axio-transport-openai`) and by `GeminiLiveTransport` / `VertexLiveTransport`
@@ -497,7 +547,7 @@ A session yields the realtime events described in {doc}`events` -
 ## Placeholder transports
 
 `axio.transport` also ships a `Dummy*` implementation of each protocol -
-`DummyCompletionTransport`, `DummyImageGenTransport`, `DummyVideoGenTransport`,
+`DummyCompletionTransport`, `DummyImageGenTransport`, `DummyImageEditTransport`, `DummyVideoGenTransport`,
 `DummyAudioGenTransport`, `DummyTTSTransport`, `DummySTTTransport`,
 `DummyEmbeddingTransport`. Each one raises `RuntimeError` when called.
 

@@ -32,7 +32,7 @@ from axio.messages import (
     input_provenance_header,
 )
 from axio.models import Capability, ModelRegistry, ModelSpec
-from axio.testing import assert_stream_contract
+from axio.testing import assert_static_model_transport_contract, assert_stream_contract
 from axio.tool import Tool
 from axio.types import StopReason, Usage
 
@@ -701,6 +701,23 @@ def test_build_payload_tool_results() -> None:
     assert msg["role"] == "tool"
     assert msg["tool_call_id"] == "call_1"
     assert msg["content"] == "22C"
+    # No preceding assistant tool_use in this turn — nothing to resolve the name to.
+    assert "name" not in msg
+
+
+def test_build_payload_tool_result_carries_name() -> None:
+    """A tool message must carry the tool `name` (resolved from the preceding
+    assistant tool_use) so strict backends like Kimi K3 can bind it."""
+    t = OpenAITransport(model=OPENAI_MODELS["gpt-4.1-mini"], api="chat")
+    messages = [
+        Message(role="assistant", content=[ToolUseBlock(id="call_1", name="get_weather", input={})]),
+        Message(role="user", content=[ToolResultBlock(tool_use_id="call_1", content="22C")]),
+    ]
+    payload = t.build_payload(messages, [], "")
+    tool_msg = payload["messages"][-1]
+    assert tool_msg["role"] == "tool"
+    assert tool_msg["tool_call_id"] == "call_1"
+    assert tool_msg["name"] == "get_weather"
 
 
 def test_build_payload_tool_result_with_image() -> None:
@@ -1168,10 +1185,8 @@ def test_model_spec_cost_defaults() -> None:
     assert spec.output_cost == 0.0
 
 
-def test_openai_models_is_registry() -> None:
-    assert isinstance(OPENAI_MODELS, ModelRegistry)
-    assert len(OPENAI_MODELS) > 0
-    assert "gpt-4.1-mini" in OPENAI_MODELS
+def test_openai_model_transport_contract() -> None:
+    assert_static_model_transport_contract(OpenAITransport())
 
 
 def test_default_model_is_terra() -> None:

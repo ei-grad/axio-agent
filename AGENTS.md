@@ -321,7 +321,7 @@ Both halves of the OpenAI Responses API live in one package because two transpor
 
 ### Transport protocol (`axio/transport.py`)
 
-Nine `@runtime_checkable` Protocols. A transport implements as many as it supports. `OpenAITransport` is `CompletionTransport, EmbeddingTransport`. `GoogleTransport` is `CompletionTransport, ImageGenTransport, VideoGenTransport`.
+Ten `@runtime_checkable` Protocols. A transport implements as many as it supports. `OpenAITransport` is `CompletionTransport, EmbeddingTransport`. `GoogleTransport` is `CompletionTransport, ImageGenTransport, VideoGenTransport, SearchTransport`.
 
 ```python
 @runtime_checkable
@@ -340,8 +340,9 @@ class CompletionTransport(Protocol):
 | `TTSTransport` | `synthesize(text, *, voice=None) -> AsyncIterator[bytes]` |
 | `STTTransport` | `async transcribe(audio, media_type="audio/wav") -> str` |
 | `EmbeddingTransport` | `async embed(texts) -> list[list[float]]` |
+| `SearchTransport` | `async search(query, *, model=None) -> str` |
 
-`DummyCompletionTransport` and its six siblings (`DummyImageGenTransport`, `DummyVideoGenTransport`, `DummyAudioGenTransport`, `DummyTTSTransport`, `DummySTTTransport`, `DummyEmbeddingTransport`) fail loudly when called. Use one as the transport of an agent prototype. Swap the real one in with `agent.copy(transport=...)`.
+`DummyCompletionTransport` and its seven siblings (`DummyImageGenTransport`, `DummyVideoGenTransport`, `DummyAudioGenTransport`, `DummyTTSTransport`, `DummySTTTransport`, `DummyEmbeddingTransport`, `DummySearchTransport`) fail loudly when called. Use one as the transport of an agent prototype. Swap the real one in with `agent.copy(transport=...)`.
 
 Contract for `stream()`:
 
@@ -388,7 +389,19 @@ class Agent:
     provider_output_policy: ProviderOutputPolicy = field(default_factory=ProviderOutputPolicy)
     max_output_continuations: int = 3
     tool_result_limit: ToolResultLimit | None = None
+    # Keyword-only: per-iteration hooks, providers, instructions and application guards
+    before_turn: Callable[[int], Awaitable[None]] | None = None
+    before_tools: Callable[[list[ToolUseBlock], int], Awaitable[list[ToolResultBlock]]] | None = None
+    providers: list[ToolProvider] = field(default_factory=list)
+    instructions: list[Instruction] = field(default_factory=list)
+    required_instructions: tuple[str, ...] = ()
+    before_turn_hooks: tuple[Callable[[int], Awaitable[None]], ...] = ()
+    before_tools_hooks: tuple[Callable[[list[ToolUseBlock], int], Awaitable[list[ToolResultBlock]]], ...] = ()
+    system_contributions: tuple[Callable[[], str], ...] = ()
+    tool_guards: tuple[PermissionGuard, ...] = ()
 ```
+
+Each iteration first drains `axio.notify` notifications into the context, then runs `before_turn` and `before_turn_hooks`, loads required instructions and builds the effective system prompt from `system`, `system_contributions` and loaded instructions. `before_tools` hooks preflight a tool batch before any handler runs; their replacement results bypass `tool_result_limit`.
 
 `tool_result_limit` bounds the text of every tool result (string results, text blocks beside media, streamed and interrupted output) before it is stored or reported. Past `max_chars` the result keeps its first and last parts around a notice; with `spill_dir` set the whole text is first saved there and the notice names the file. axio-repl sets it with the workspace as `spill_dir`, so a tool without a limit of its own cannot overflow the context in one step.
 

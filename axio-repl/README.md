@@ -1,6 +1,6 @@
 # axio-repl
 
-Interactive REPL coding assistant powered by the [axio](../axio) agent framework.
+Interactive REPL coding assistant powered by the [axio](https://github.com/mosquito/axio-agent/tree/main/axio) agent framework.
 Works with any LLM backend via pluggable transports — bring your own API key.
 
 ## Philosophy
@@ -259,7 +259,7 @@ environment, then explicit CLI flags. YAML is versioned and strict: unknown or
 duplicate fields, escaping relative paths, missing instruction files, and
 missing secret references stop startup. LLM credentials use
 `transport.api_key_env`; secret values do not belong in YAML. See the
-[REPL guide](../docs/guides/axio-repl.md#persistent-configuration-and-agent-bundles)
+[REPL guide](https://github.com/ei-grad/axio-agent/blob/master/docs/guides/axio-repl.md#persistent-configuration-and-agent-bundles)
 for the complete schema and sandbox registry mapping.
 
 `model_context` is optional trusted operator text from the selected agent

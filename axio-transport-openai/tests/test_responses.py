@@ -226,6 +226,7 @@ class _FakeContent:
 class _FakeResponse:
     def __init__(self, events: list[dict[str, Any]], *, trailing_newline: bool = True) -> None:
         self.status = 200
+        self.headers: dict[str, str] = {}
         self.content = _FakeContent(events, trailing_newline=trailing_newline)
 
 

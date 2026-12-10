@@ -24,7 +24,14 @@ dependencies = [
 
 [project.optional-dependencies]
 # Needed only for --sandbox docker; without it the tools run on the host.
-docker = ["axio-tools-docker"]
+docker = ["axio-tools-docker", "aiodocker>=0.26"]
+local = ["axio-tools-local"]
+mcp = ["axio-tools-mcp"]
+openai = ["axio-transport-openai"]
+google = ["axio-transport-google"]
+anthropic = ["axio-transport-anthropic"]
+codex = ["axio-transport-codex"]
+all = ["axio-repl[local,mcp,openai,google,anthropic,codex]"]
 
 [project.scripts]
 axio-repl = "axio_repl:main_sync"
@@ -61,6 +68,13 @@ follow_imports = "skip"
 
 [dependency-groups]
 dev = [
+    "axio-tools-local",
+    "axio-tools-mcp",
+    "axio-transport-google",
+    "axio-transport-openai",
+    "axio-tui",
+    "aiohttp-tiny-mcp~=0.5.8",
+    "pydantic>=2",
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "mypy>=1.14",

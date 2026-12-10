@@ -31,8 +31,8 @@ from axio.messages import (
     Message,
     input_provenance_header,
 )
-from axio.models import Capability, ModelRegistry, ModelSpec
-from axio.testing import assert_stream_contract
+from axio.models import Capability, ModelSpec
+from axio.testing import assert_static_model_transport_contract, assert_stream_contract
 from axio.tool import Tool
 from axio.types import StopReason
 from axio_sse import Payload
@@ -46,10 +46,11 @@ from axio_transport_google import (
     UsageMetadata,
     _build_contents_json,
     _build_tools_json,
-    _get_anthropic_models,
     _tool_name_from_id,
     _Turn,
     _usage,
+    format_grounded_response,
+    valid_thinking_levels,
 )
 from axio_transport_google._generated_types import Part
 
@@ -393,7 +394,45 @@ def test_build_tools_json() -> None:
     assert len(declarations) == 1
     assert declarations[0]["name"] == "search"
     assert declarations[0]["description"] == "Search the web"
-    assert "query" in declarations[0]["parameters"].get("properties", {})
+    assert "query" in declarations[0]["parametersJsonSchema"].get("properties", {})
+
+
+def test_google_search_request_body() -> None:
+    t = GoogleTransport(api_key="test-key", google_search=True)
+    body = t._build_request_body([], [], "")
+    assert "tools" in body
+    assert body["tools"] == [{"googleSearch": {}}]
+
+
+def test_google_search_with_function_tools() -> None:
+    tool: Tool[Any] = Tool(name="search", description="Search", handler=_dummy_tool)
+    t = GoogleTransport(api_key="test-key", google_search=True)
+    body = t._build_request_body([], [tool], "")
+    assert "tools" in body
+    assert len(body["tools"]) == 2
+    assert "functionDeclarations" in body["tools"][0]
+    assert body["tools"][1] == {"googleSearch": {}}
+
+
+def test_format_grounded_response() -> None:
+    grounding = {
+        "webSearchQueries": ["latest python version"],
+        "groundingChunks": [
+            {"web": {"uri": "https://www.python.org", "title": "Python.org"}},
+            {"web": {"uri": "https://en.wikipedia.org/wiki/Python", "title": "Wikipedia"}},
+        ],
+    }
+    formatted = format_grounded_response("Python 3.14 is the latest release.", grounding)
+    assert "Python 3.14 is the latest release." in formatted
+    assert "Sources:" in formatted
+    assert "- [Python.org](https://www.python.org)" in formatted
+    assert "- [Wikipedia](https://en.wikipedia.org/wiki/Python)" in formatted
+
+
+def test_format_grounded_response_empty() -> None:
+    assert format_grounded_response("", None) == "No search results found."
+    assert format_grounded_response("", {}) == "No search results found."
+    assert format_grounded_response("Only text", None) == "Only text"
 
 
 # ---------------------------------------------------------------------------
@@ -403,16 +442,18 @@ def test_build_tools_json() -> None:
 
 def test_transport_defaults() -> None:
     t = GoogleTransport()
-    assert t.model.id == "gemini-3.1-flash-lite-preview"
+    assert_static_model_transport_contract(t)
     assert t.name == "Google GenAI"
 
 
 def test_transport_to_from_dict() -> None:
-    t = GoogleTransport(api_key="test-key")
+    t = GoogleTransport(api_key="test-key", google_search=True)
     d = t.to_dict()
     assert d["api_key"] == "test-key"
+    assert d["google_search"] is True
     t2 = GoogleTransport.from_dict(d)
     assert t2.api_key == "test-key"
+    assert t2.google_search is True
 
 
 def test_transport_vertexai_to_from_dict() -> None:
@@ -435,19 +476,12 @@ def test_transport_non_vertexai_no_extra_fields(monkeypatch: Any) -> None:
     assert "project" not in d
 
 
-def test_genai_models_registry() -> None:
-    assert isinstance(GENAI_MODELS, ModelRegistry)
-    assert "gemini-3-flash-preview" in GENAI_MODELS
-    assert "gemini-3.1-pro-preview" in GENAI_MODELS
-    assert "gemini-3.1-flash-lite-preview" in GENAI_MODELS
-
-
-def test_vertexai_anthropic_models_registry() -> None:
-    models = _get_anthropic_models()
-    assert isinstance(models, ModelRegistry)
-    assert "anthropic/claude-sonnet-4-6" in models
-    assert "anthropic/claude-opus-4-6" in models
-    assert "anthropic/claude-haiku-4-5" in models
+def test_vertexai_rejects_legacy_anthropic_model_without_substitution() -> None:
+    transport = GoogleTransport(vertexai=True, model=ModelSpec("anthropic/claude-sonnet-4-6"))
+    with pytest.raises(StreamError, match="anthropic-vertex"):
+        transport.stream([], [], "")
+    assert transport.model.id == "anthropic/claude-sonnet-4-6"
+    assert all(not name.startswith("anthropic/") for name in GENAI_MODELS.keys())
 
 
 # ---------------------------------------------------------------------------
@@ -455,10 +489,40 @@ def test_vertexai_anthropic_models_registry() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_nano_banana_model_has_image_generation() -> None:
-    spec = GENAI_MODELS["gemini-3.1-flash-image-preview"]
-    assert Capability.image_generation in spec.capabilities
-    assert Capability.vision in spec.capabilities
+def test_nano_banana_models_have_published_limits_and_capabilities() -> None:
+    expected = {
+        "gemini-3.1-flash-image": (131_072, 32_768, True, False, 0.50, 3.0),
+        "gemini-3.1-flash-lite-image": (65_536, 4_096, True, True, 0.25, 1.50),
+        "gemini-3-pro-image": (65_536, 32_768, True, False, 2.0, 12.0),
+        "gemini-2.5-flash-image": (65_536, 32_768, False, False, 0.30, 2.50),
+    }
+
+    for model_id, (context, output, reasoning, tool_use, input_cost, output_cost) in expected.items():
+        spec = GENAI_MODELS[model_id]
+        assert spec.context_window == context
+        assert spec.max_output_tokens == output
+        assert Capability.image_generation in spec.capabilities
+        assert Capability.vision in spec.capabilities
+        assert (Capability.reasoning in spec.capabilities) is reasoning
+        assert (Capability.tool_use in spec.capabilities) is tool_use
+        assert spec.input_cost == input_cost
+        assert spec.output_cost == output_cost
+
+
+def test_image_models_do_not_look_free_to_cost_based_selection() -> None:
+    cheapest = GENAI_MODELS.by_capability(Capability.reasoning).by_cost().first()
+
+    assert cheapest.id == "gemini-2.5-flash-lite"
+
+
+def test_only_tool_capable_image_model_gets_function_declarations() -> None:
+    tool: Tool[Any] = Tool(name="search", description="Search", handler=_dummy_tool)
+
+    flash_lite = GoogleTransport(model=GENAI_MODELS["gemini-3.1-flash-lite-image"])
+    assert "tools" in flash_lite._build_request_body([], [tool], "")
+
+    flash = GoogleTransport(model=GENAI_MODELS["gemini-3.1-flash-image"])
+    assert "tools" not in flash._build_request_body([], [tool], "")
 
 
 def test_dedicated_gen_models_not_in_chat_registry() -> None:
@@ -497,12 +561,14 @@ def test_string_settings_coercion() -> None:
         top_p="0.9",  # type: ignore[arg-type]
         seed="42",  # type: ignore[arg-type]
         thinking_budget="4096",  # type: ignore[arg-type]
+        google_search="true",  # type: ignore[arg-type]
     )
     assert t.vertexai is True
     assert t.temperature == 0.7
     assert t.top_p == 0.9
     assert t.seed == 42
     assert t.thinking_budget == 4096
+    assert t.google_search is True
 
 
 # ---------------------------------------------------------------------------
@@ -584,7 +650,6 @@ def test_effort_maps_xhigh_to_high_native_thinking_level() -> None:
     ("model_id", "requested", "expected"),
     [
         ("gemini-3.1-pro-preview", "medium", "MEDIUM"),
-        ("gemini-3-pro-preview", "medium", "HIGH"),
         ("gemini-3-flash-preview", "none", "MINIMAL"),
         ("gemini-3.1-flash-lite-preview", "max", "HIGH"),
     ],
@@ -599,33 +664,6 @@ def test_effort_uses_catalog_specific_thinking_levels(model_id: str, requested: 
     assert transport._build_generation_config_json()["thinkingConfig"]["thinkingLevel"] == expected
 
 
-def test_unknown_gemini_3_image_variant_uses_prompt_fallback() -> None:
-    model = ModelSpec(
-        id="gemini-3.1-flash-lite-image-preview",
-        capabilities=frozenset({Capability.text, Capability.reasoning}),
-    )
-    transport = GoogleTransport(model=model)
-
-    state = transport.configure_effort("medium")
-
-    assert state.mechanism.value == "prompt-fallback"
-    assert transport.thinking_level is None
-
-
-def test_vertex_claude_4_6_uses_anthropic_native_effort() -> None:
-    transport = GoogleTransport(
-        vertexai=True,
-        model=_get_anthropic_models()["anthropic/claude-sonnet-4-6"],
-    )
-
-    state = transport.configure_effort("medium")
-    payload = transport._make_anthropic_proxy().build_payload([], [], "")
-
-    assert state.mechanism.value == "native-effort"
-    assert payload["thinking"] == {"type": "adaptive"}
-    assert payload["output_config"] == {"effort": "medium"}
-
-
 def test_effort_default_removes_native_override() -> None:
     transport = GoogleTransport(model=GENAI_MODELS["gemini-3.1-pro-preview"])
     transport.configure_effort("low")
@@ -636,6 +674,59 @@ def test_effort_default_removes_native_override() -> None:
     assert state.requested is None
     assert "thinkingLevel" not in thinking
     assert "thinkingBudget" not in thinking
+
+
+def test_gemini_38_uses_its_published_thinking_levels_and_provider_default() -> None:
+    transport = GoogleTransport(thinking_budget=4096)
+
+    assert valid_thinking_levels(transport.model.id) == ("LOW", "MEDIUM", "HIGH")
+    assert transport._build_generation_config_json()["thinkingConfig"] == {"includeThoughts": True}
+
+
+def test_gemini_37_does_not_offer_minimal_thinking() -> None:
+    transport = GoogleTransport(model=GENAI_MODELS["gemini-3.7-flash"])
+
+    assert valid_thinking_levels(transport.model.id) == ("LOW", "MEDIUM", "HIGH")
+
+
+def test_gemini_3_models_keep_their_provider_thinking_default() -> None:
+    for model_id in (
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-3-flash-preview",
+    ):
+        transport = GoogleTransport(model=GENAI_MODELS[model_id])
+        assert transport._build_generation_config_json()["thinkingConfig"] == {"includeThoughts": True}
+
+
+def test_flash_lite_image_uses_its_published_thinking_levels() -> None:
+    transport = GoogleTransport(model=GENAI_MODELS["gemini-3.1-flash-lite-image"])
+
+    assert valid_thinking_levels(transport.model.id) == ("MINIMAL", "HIGH")
+
+
+def test_gemini_4_argon_in_registry_and_uses_published_thinking_levels() -> None:
+    argon = GENAI_MODELS["gemini-4-argon"]
+    assert argon.context_window == 1_048_576
+    assert argon.max_output_tokens == 65_536
+    assert Capability.reasoning in argon.capabilities
+    assert Capability.tool_use in argon.capabilities
+
+    transport = GoogleTransport(model=argon, thinking_level="HIGH")
+    assert valid_thinking_levels(transport.model.id) == ("LOW", "MEDIUM", "HIGH")
+    config = transport._build_generation_config_json()
+    assert config["thinkingConfig"] == {"includeThoughts": True, "thinkingLevel": "HIGH"}
+
+
+def test_valid_thinking_levels_gemini_4() -> None:
+    assert valid_thinking_levels("gemini-4-argon") == ("LOW", "MEDIUM", "HIGH")
+    assert valid_thinking_levels("gemini-4-argon-high") == ("LOW", "MEDIUM", "HIGH")
+    assert valid_thinking_levels("gemini-4-argon-medium") == ("LOW", "MEDIUM", "HIGH")
+    assert valid_thinking_levels("gemini-4-argon-low") == ("LOW", "MEDIUM", "HIGH")
+    assert valid_thinking_levels("gemini-4-hydrogen-sonar") == ("LOW", "MEDIUM", "HIGH")
 
 
 class TestUsageAccounting:

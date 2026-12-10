@@ -16,6 +16,7 @@ from typing import Annotated, TextIO
 
 from axio.exceptions import HandlerError
 from axio.field import Field, StrictStr
+from axio.tool_access import Access, tool_access
 
 type OutputRecord = tuple[float, str, str]
 
@@ -529,6 +530,7 @@ async def _shell_stream(
             output_log.close()
 
 
+@tool_access(lambda arguments: (Access("execute", arguments.get("cwd", ".")),))
 async def shell(
     command: StrictStr,
     timeout: int = 5,

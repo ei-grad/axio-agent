@@ -28,7 +28,7 @@ assistant to a tested multi-session harness with isolated execution.
 :link: concepts/index
 :link-type: doc
 
-Reference documentation for the agent, transports, tools, events, and context.
+Understand agents, instructions and skills, tool providers, permissions, and context.
 :::
 
 :::{grid-item-card} Extension Guides
@@ -43,6 +43,13 @@ Write transports, tools, guards, and context stores.
 :link-type: doc
 
 Public classes, events, and methods.
+:::
+
+:::{grid-item-card} Packages
+:link: packages/index
+:link-type: doc
+
+Choose packages, install them, and start using each library or application.
 :::
 
 ::::
@@ -103,7 +110,7 @@ Plain async tools
 quick-start
 concepts/index
 guides/index
-packages
+packages/index
 api/index
 troubleshooting
 glossary

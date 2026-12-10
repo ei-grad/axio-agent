@@ -7,19 +7,23 @@ import copy
 import inspect
 import json
 import logging
+import math
+import types
+import typing
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from types import MappingProxyType
-from typing import Any, get_args, get_type_hints
+from typing import Any, get_args, get_origin, get_type_hints
 
 from .background import BACKGROUND_PROPERTY
 from .exceptions import GuardCrash, GuardError, HandlerCrash, HandlerError
 from .field import MISSING, FieldInfo, bare_type, get_field_info
 from .permission import PermissionGuard
 from .schema import build_tool_schema
+from .tool_access import AccessDescriptor
 from .types import ToolCallID, ToolName
 
 type JSONSchema = dict[str, Any]
@@ -38,47 +42,83 @@ SCHEMA_JSON_TYPE_MAP: dict[str, type] = {
     "boolean": bool,
     "array": list,
     "object": dict,
+    "null": type(None),
 }
 
 
 def _coerce_scalar(value: str, target: type) -> Any:
     if target is bool:
-        low = value.strip().lower()
-        return {"true": True, "false": False}.get(low, value)
+        normalized = value.strip().lower()
+        return {"true": True, "false": False}.get(normalized, value)
     if target in (int, float):
         try:
-            return target(value)
+            converted = target(value)
         except ValueError:
             return value
+        if isinstance(converted, float) and not math.isfinite(converted):
+            return value
+        return converted
     return value
 
 
-def _coerce_model_argument(value: Any, hint: Any) -> Any:
-    """Forgive the argument types models most often get wrong.
+def _coercion_targets(hint: Any) -> set[type]:
+    origin = get_origin(hint)
+    if origin is typing.Annotated:
+        return _coercion_targets(get_args(hint)[0])
+    if origin is types.UnionType or origin is typing.Union:
+        return {bare_type(argument) for argument in get_args(hint) if argument is not type(None)}
+    return {bare_type(hint)}
 
-    A list arrives as '["a","b"]', a number as "10", a flag as "true". The
-    schema advertises the real type, so this does not invite the mistake - it
-    just avoids spending a whole turn telling the model about one. Anything that
-    does not convert cleanly is left alone to fail validation as before.
+
+def _contains_non_finite_number(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, list):
+        return any(_contains_non_finite_number(item) for item in value)
+    if isinstance(value, dict):
+        return any(_contains_non_finite_number(item) for item in value.values())
+    return False
+
+
+def _coerce_model_argument(value: Any, hint: Any, *, strict: bool) -> Any:
+    """Repair common model-side JSON double encoding before validation.
+
+    The advertised schema remains unchanged. Only strings that cleanly decode
+    to the declared list, numeric, or boolean type are converted; every other
+    value follows the existing validation error path.
     """
-    if not isinstance(value, bool) and isinstance(value, str):
-        targets = {bare_type(hint), *(bare_type(a) for a in get_args(hint))}
+    if not strict and not isinstance(value, bool) and isinstance(value, str):
+        targets = _coercion_targets(hint)
+        if str in targets:
+            return value
         if list in targets:
             try:
                 parsed = json.loads(value)
             except (ValueError, TypeError):
-                return value
-            return parsed if isinstance(parsed, list) else value
+                pass
+            else:
+                if isinstance(parsed, list) and not _contains_non_finite_number(parsed):
+                    return parsed
         for target in (bool, int, float):
             if target in targets:
-                return _coerce_scalar(value, target)
+                converted = _coerce_scalar(value, target)
+                if not isinstance(converted, str):
+                    return converted
     return value
 
 
 def hint_from_json_schema(prop_schema: dict[str, Any]) -> Any:
     """Return the Python type hint for a single JSON Schema property definition."""
     t = prop_schema.get("type")
-    if t is not None:
+    if isinstance(t, list):
+        # JSON Schema permits type arrays, including nullable MCP arguments.
+        if not t or not all(isinstance(item, str) for item in t):
+            return object
+        hint: Any = SCHEMA_JSON_TYPE_MAP.get(t[0], object)
+        for item in t[1:]:
+            hint = hint | SCHEMA_JSON_TYPE_MAP.get(item, object)
+        return hint
+    if isinstance(t, str):
         return SCHEMA_JSON_TYPE_MAP.get(t, object)
     any_of = prop_schema.get("anyOf")
     if any_of is not None:
@@ -125,6 +165,8 @@ class Tool[T]:
     context: T = field(default=MappingProxyType({}), compare=False)  # type: ignore[assignment]
     schema: MappingProxyType[str, Any] = field(default=MappingProxyType({}), repr=False, compare=False)
     detachable: bool = True
+    access: AccessDescriptor | None = field(default=None, kw_only=True, repr=False, compare=False)
+    permission_identity: str = field(default="", kw_only=True, repr=False)
     _semaphore: asyncio.Semaphore | None = field(init=False, default=None, repr=False, compare=False)
     _fields: Mapping[str, tuple[Any, FieldInfo]] = field(
         init=False, repr=False, compare=False, default_factory=lambda: MappingProxyType({})
@@ -133,6 +175,8 @@ class Tool[T]:
     _schema_explicit: bool = field(init=False, default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.access is None:
+            object.__setattr__(self, "access", getattr(self.handler, "__axio_access__", None))
         if not inspect.iscoroutinefunction(self.handler):
             raise TypeError(
                 f"Tool {self.name!r} handler {self.handler!r} must be an async function (coroutinefunction)."
@@ -225,7 +269,7 @@ class Tool[T]:
                 if fi.default is not MISSING and name not in required_set:
                     kwargs[name] = fi.default
             else:
-                kwargs[name] = _coerce_model_argument(kwargs[name], hint)
+                kwargs[name] = _coerce_model_argument(kwargs[name], hint, strict=fi.strict)
                 fi.validate(kwargs[name], name, hint)
         missing = [name for name in required_set if name not in kwargs]
         if missing:

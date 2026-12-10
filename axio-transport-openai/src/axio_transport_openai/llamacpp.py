@@ -7,7 +7,7 @@ import logging
 import os
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 import aiohttp
 from axio.events import StreamEvent
@@ -142,6 +142,13 @@ class LlamaCppTransport(ChatCompletionsTransport):
     make the TUI present models whose first completion can silently autoload
     them. Axio never loads, unloads, downloads, or refreshes llama.cpp's cache.
     """
+
+    display_name: ClassVar[str] = "llama.cpp"
+    env_vars: ClassVar[tuple[str, ...]] = ()
+    supports_temperature: ClassVar[bool] = False
+    supports_max_tokens: ClassVar[bool] = True
+    supports_debug: ClassVar[bool] = False
+    supports_thinking: ClassVar[bool] = False
 
     name: str = "llama.cpp"
     base_url: str = field(default_factory=lambda: os.environ.get("LLAMA_CPP_BASE_URL", LLAMA_CPP_BASE_URL))

@@ -6,8 +6,10 @@ import os
 from axio.diff import MAX_DIFF_SOURCE_BYTES, describe_write
 from axio.exceptions import HandlerError
 from axio.field import StrictStr
+from axio.tool_access import file_access, tool_access
 
 
+@tool_access(file_access("write", "path"))
 async def write_file(
     path: StrictStr,
     content: str,

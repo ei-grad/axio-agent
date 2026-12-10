@@ -39,33 +39,21 @@ All events are frozen dataclasses with `slots=True`:
   Same shape as `TextDelta`. All four transports emit it.
 
 `ReasoningSignature`
-: The provider's opaque proof that the reasoning block at `index` is its own.
-  ```python
-  @dataclass(frozen=True, slots=True)
-  class ReasoningSignature:
-      index: int
-      data: str
-      redacted: bool = False
-      id: str = ""
-  ```
+: The provider's opaque proof for a reasoning block at `index`. Its `signature`
+  must be stored with that block. `provider` identifies the issuing protocol;
+  `id` names the reasoning item when required. `redacted=True` means the provider
+  withheld the reasoning text and sent only its proof.
 
 `TextSignature`
-: The provider's opaque proof that the answer text at `index` is its own. Gemini signs the part it
-  produced, which may be plain text rather than reasoning. Stored on the `TextBlock`, because a
-  proof held as reasoning would be replayed on a part the provider never signed.
-  ```python
-  @dataclass(frozen=True, slots=True)
-  class TextSignature:
-      index: int
-      data: str
-  ```
-  The agent attaches it to the `ReasoningBlock` it belongs to so the turn can be
-  sent back unaltered. Never inspect, decode, re-encode or truncate `data`.
-  Anthropic refuses a returned thinking block whose signature is missing or
-  changed. Google reports a `MISSING_THOUGHT_SIGNATURE` finish reason for the
-  same failure. `redacted=True` means the provider withheld the reasoning text.
-  Only the proof travels. `id` is how the provider names the block, where it
-  names them at all.
+: The provider's opaque proof for answer text at `index`. The agent stores its
+  `signature` and `provider` on the corresponding `TextBlock`. A text proof
+  belongs to that text, even when it arrives beside reasoning or a tool call.
+
+Preserve signatures exactly as received: never inspect, decode, re-encode, or
+truncate them. A signed block is finished; later text starts another block.
+Replaying a proof on altered content or for another provider can cause the next
+request to fail. Context stores must preserve these fields along with the text.
+See {doc}`context` for conversation persistence and provider replay.
 
 `Refusal`
 : The model declined, or the provider blocked the turn.
@@ -284,6 +272,16 @@ All events are frozen dataclasses with `slots=True`:
 
 ## Provider passthrough
 
+Hosted tools such as provider-side search run at the model endpoint. They do not
+call one of your application's `Tool` handlers. Their output may still need to
+travel in conversation history so the next request can continue the turn.
+
+`ProviderOutput` carries one such replayable item. The agent stores it as a
+`ProviderBlock`, preserving the provider's object, kind, ID, and provider name.
+Context stores must round-trip it intact; the originating transport decides
+how to replay it. It is not an instruction to execute the hosted tool locally.
+See {doc}`context` for persistence and replay.
+
 `ProviderEvent`
 : A provider payload axio does not model, forwarded verbatim.
   ```python
@@ -302,6 +300,10 @@ All events are frozen dataclasses with `slots=True`:
   shared Responses reader, so its events say `"openai"` too.
 
   A consumer that does not recognise `(provider, kind)` ignores it.
+
+  This is an observation for the harness, not stored conversation content.
+  Use it for provider-specific UI or diagnostics. When a provider item must be
+  replayed, `ProviderOutput` carries that separate responsibility.
 
 ### Why the transports forward instead of naming
 
@@ -330,13 +332,37 @@ logprobs, extra choices).
 These come from a duplex {ref}`realtime session <protocols>`, not from
 `CompletionTransport.stream()`:
 
+`TurnStarted`
+: A realtime response began; optional `response_id` correlates its output,
+  tool calls, results and completion with interruption.
+
 `AudioOutputDelta`
 : A chunk of assistant audio. `data: bytes`, `media_type: str` defaulting to
-  `"audio/pcm;rate=24000"`.
+  `"audio/pcm;rate=24000"`. Optional keyword-only `item_id`, `response_id` and
+  `content_index` identify its content part where the provider supplies them.
+
+`AudioOutputEnd`
+: The provider finished streaming one audio part. Carries the same optional IDs;
+  it does not mean the local speaker finished playback.
 
 `TranscriptDelta`
 : A live transcript chunk. `role: Literal["user", "assistant"]` says whether it
   is server-side STT of the microphone or the assistant's own speech.
+  Optional keyword-only `item_id`, `response_id` and `content_index` correlate
+  deltas with their final transcript.
+
+`TranscriptFinal`
+: The authoritative `text` for a transcript part, replacing deltas. Contains
+  `role`, `status` (`"completed"` or `"failed"`) and optional keyword-only IDs.
+  Completion describes transcription, including for cancelled assistant responses;
+  correlate the response ID with `TurnComplete` to learn response status.
+  Input ASR may finish after the assistant response. A failed input transcript
+  has empty text; OpenAI keeps the audio session alive. Its completed/failed
+  provider events are also forwarded as `ProviderEvent` with the original kind
+  and item/content identities. Completed events retain separate ASR `usage`
+  (tokens or duration), independent of `TurnComplete.usage`. Missing usage is
+  unknown, not zero. Raw provider data can include private transcript/error
+  text: project only the fields your application needs before persistence.
 
 `SpeechStarted` / `SpeechStopped`
 : Server voice-activity detection saw the user start or stop speaking. Neither
@@ -344,7 +370,8 @@ These come from a duplex {ref}`realtime session <protocols>`, not from
 
 `TurnComplete`
 : The assistant turn finished. `stop_reason: StopReason` and
-  `usage: Usage | None = None`. A `tool_use` stop reason means pending tool
+  `usage: Usage | None = None` and optional keyword-only `response_id`.
+  A `tool_use` stop reason means pending tool
   calls should run before the next turn starts.
 
 <!-- The blocks above mirror the source; the ones below are executed by markdown-pytest. -->
@@ -401,10 +428,13 @@ type StreamEvent = (
     | ProviderEvent
     | SessionEndEvent
     | AudioOutputDelta
+    | AudioOutputEnd
     | TranscriptDelta
+    | TranscriptFinal
     | SpeechStarted
     | SpeechStopped
     | TurnComplete
+    | TurnStarted
 )
 ```
 
@@ -469,10 +499,14 @@ import asyncio
 from axio import Agent, IterationEnd, MemoryContextStore, Refusal, StopReason, Usage
 from axio.testing import StubTransport
 
-transport = StubTransport([[
-    Refusal(index=0, text="I can't help with that.", category="policy"),
-    IterationEnd(0, StopReason.refusal, Usage(12, 4)),
-]])
+transport = StubTransport(
+    [
+        [
+            Refusal(index=0, text="I can't help with that.", category="policy"),
+            IterationEnd(0, StopReason.refusal, Usage(12, 4)),
+        ]
+    ]
+)
 agent = Agent(system="You are helpful.", transport=transport)
 
 answer = asyncio.run(agent.run("...", MemoryContextStore()))

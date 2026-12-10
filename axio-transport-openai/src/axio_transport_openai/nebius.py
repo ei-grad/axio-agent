@@ -6,7 +6,7 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 from axio.effort import EffortState
 from axio.exceptions import StreamError
@@ -51,6 +51,18 @@ def _context_window(model_id: str, published: Any) -> int:
 
 @dataclass(slots=True)
 class NebiusTransport(ThinkingMixin, ChatCompletionsTransport):
+    default_models: ClassVar[dict[str, str]] = {
+        "chat": "MiniMaxAI/MiniMax-M2.5",
+        "vision": "Qwen/Qwen2.5-VL-72B-Instruct",
+    }
+
+    display_name: ClassVar[str] = "Nebius"
+    env_vars: ClassVar[tuple[str, ...]] = ("NEBIUS_API_KEY",)
+    supports_temperature: ClassVar[bool] = False
+    supports_max_tokens: ClassVar[bool] = True
+    supports_debug: ClassVar[bool] = False
+    supports_thinking: ClassVar[bool] = True
+
     name: str = "Nebius AI Studio"
     api_key: str = field(default_factory=lambda: os.environ.get("NEBIUS_API_KEY", ""))
     base_url: str = "https://api.tokenfactory.nebius.com/v1"

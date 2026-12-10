@@ -1,7 +1,6 @@
 import os
 import sys
 
-
 project = "Axio"
 copyright = "2025, Axio contributors"
 author = "Axio contributors"
@@ -27,6 +26,8 @@ myst_enable_extensions = [
     "deflist",
     "attrs_inline",
 ]
+# Package READMEs are shared with GitHub, which renders plain ```mermaid fences.
+myst_fence_as_directive = ["mermaid"]
 
 templates_path = ["_templates"]
 html_static_path = ["_static"]

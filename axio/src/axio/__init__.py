@@ -7,6 +7,7 @@ from .effort import EFFORT_LEVELS, EffortControl, EffortLevel, EffortMechanism, 
 from .events import (
     AudioOutput,
     AudioOutputDelta,
+    AudioOutputEnd,
     BlockEnd,
     Citation,
     Error,
@@ -32,7 +33,9 @@ from .events import (
     ToolResult,
     ToolUseStart,
     TranscriptDelta,
+    TranscriptFinal,
     TurnComplete,
+    TurnStarted,
     VideoOutput,
 )
 from .exceptions import (
@@ -50,7 +53,15 @@ from .realtime import RealtimeAgent
 from .selector import ToolSelector
 from .stream import AgentStream
 from .tool import CONTEXT, CURRENT_TOOL_CALL, Tool, ToolCallContext
-from .transport import CompletionTransport, OutputTokenLimitSource, RealtimeSession, RealtimeTransport
+from .transport import (
+    CompletionTransport,
+    OutputTokenLimitSource,
+    RealtimePlaybackControl,
+    RealtimeSession,
+    RealtimeToolBatch,
+    RealtimeToolResponse,
+    RealtimeTransport,
+)
 from .types import INCOMPLETE, CostSource, StopReason, Usage
 
 __all__ = [
@@ -58,6 +69,7 @@ __all__ = [
     "AgentStream",
     "AudioOutput",
     "AudioOutputDelta",
+    "AudioOutputEnd",
     "BlockEnd",
     "CONTEXT",
     "CURRENT_TOOL_CALL",
@@ -92,7 +104,10 @@ __all__ = [
     "ProviderOutputLimitError",
     "ProviderOutputPolicy",
     "RealtimeAgent",
+    "RealtimePlaybackControl",
     "RealtimeSession",
+    "RealtimeToolBatch",
+    "RealtimeToolResponse",
     "RealtimeTransport",
     "ProviderBlock",
     "ReasoningBlock",
@@ -121,7 +136,9 @@ __all__ = [
     "ToolUseBlock",
     "ToolUseStart",
     "TranscriptDelta",
+    "TranscriptFinal",
     "TurnComplete",
+    "TurnStarted",
     "Usage",
     "VideoOutput",
     "OutputTokenLimitSource",

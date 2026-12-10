@@ -9,8 +9,8 @@ import logging
 import os
 from collections import deque
 from collections.abc import AsyncIterator, Iterator
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from dataclasses import dataclass, field, replace
+from typing import Any, ClassVar, Final, Protocol, cast
 
 import aiohttp
 from axio.blocks import (
@@ -58,7 +58,14 @@ from axio.models import Capability, ModelRegistry, ModelSpec
 from axio.retry import is_retryable, retry_delay
 from axio.schema import strip_title
 from axio.tool import Tool
-from axio.transport import CompletionTransport, ImageGenTransport, VideoGenTransport
+from axio.transport import (
+    CompletionTransport,
+    ImageGenTransport,
+    VideoGenTransport,
+)
+from axio.transport import (
+    SearchTransport as SearchTransport,
+)
 from axio.types import StopReason, Usage, stop_reason_from
 from axio_sse import Payload, Wire, payloads
 
@@ -77,9 +84,6 @@ from axio_transport_google._generated_types import (
     Tool as ToolDict,
 )
 
-if TYPE_CHECKING:
-    from axio_transport_anthropic import AnthropicTransport
-
 logger = logging.getLogger(__name__)
 
 #: What this protocol is called wherever its name is written: on the proofs it issues and on the
@@ -95,27 +99,23 @@ class _RefreshableCredentials(Protocol):
     def refresh(self, request: object) -> None: ...
 
 
-# ── Thinking level helpers ──────────────────────────────────────────
-
-
 def valid_thinking_levels(model_id: str) -> tuple[str, ...] | None:
-    """Return valid thinkingLevel values for a Gemini 3+ model, or None for budget-based (2.5) models."""
+    """Return valid thinkingLevel values for a Gemini 3+ / Gemini 4+ model, or None for budget-based (2.5) models."""
     normalized = model_id.lower()
+    if "gemini-4" in normalized or "argon" in normalized:
+        return ("LOW", "MEDIUM", "HIGH")
     if "gemini-3" not in normalized:
-        return None
-    if "-flash-lite-image" in normalized:
         return None
     if "-pro-image" in normalized:
         return ("HIGH",)
-    if "-flash-image" in normalized:
-        return ("MINIMAL", "HIGH")
-    if "gemini-3.1-pro" in normalized:
+    if "-pro" in normalized:
         return ("LOW", "MEDIUM", "HIGH")
-    if "gemini-3-pro" in normalized:
-        return ("LOW", "HIGH")
-    if "-flash-lite" in normalized or "-flash" in normalized:
-        return ("MINIMAL", "LOW", "MEDIUM", "HIGH")
-    return None
+    if "-flash-image" in normalized or "-flash-lite-image" in normalized:
+        return ("MINIMAL", "HIGH")
+    if "gemini-3.8-flash" in normalized or "gemini-3.7-flash" in normalized:
+        return ("LOW", "MEDIUM", "HIGH")
+    # Flash, Flash-Lite
+    return ("MINIMAL", "LOW", "MEDIUM", "HIGH")
 
 
 _THINKING_BUDGETS = {
@@ -162,11 +162,69 @@ _VT = frozenset({Capability.text, Capability.vision, Capability.audio, Capabilit
 _RT = frozenset(
     {Capability.text, Capability.reasoning, Capability.vision, Capability.audio, Capability.video, Capability.tool_use}
 )
-_IMG = frozenset({Capability.text, Capability.vision, Capability.image_generation})
+_IMG = frozenset({Capability.text, Capability.reasoning, Capability.vision, Capability.image_generation})
+_IMG_TOOL = _IMG | {Capability.tool_use}
+_IMG_25 = frozenset({Capability.text, Capability.vision, Capability.image_generation})
 
 GENAI_MODELS: ModelRegistry = ModelRegistry(
     {
         # --- Gemini chat/reasoning models ---
+        ModelSpec(
+            id="gemini-3.8-flash",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=0.75,
+            output_cost=3.75,
+        ),
+        ModelSpec(
+            id="gemini-4-argon",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=2.0,
+            output_cost=12.0,
+        ),
+        ModelSpec(
+            id="gemini-3.7-flash",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=0.75,
+            output_cost=3.75,
+        ),
+        ModelSpec(
+            id="gemini-3.6-flash",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=0.75,
+            output_cost=3.75,
+        ),
+        ModelSpec(
+            id="gemini-3.5-flash",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=1.50,
+            output_cost=9.0,
+        ),
+        ModelSpec(
+            id="gemini-3.5-flash-lite",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=0.30,
+            output_cost=2.50,
+        ),
+        ModelSpec(
+            id="gemini-3.1-flash-lite",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=0.25,
+            output_cost=1.50,
+        ),
         ModelSpec(
             id="gemini-3.1-pro-preview",
             context_window=1_048_576,
@@ -184,47 +242,64 @@ GENAI_MODELS: ModelRegistry = ModelRegistry(
             output_cost=3.0,
         ),
         ModelSpec(
-            id="gemini-3.1-flash-lite-preview",
+            id="gemini-2.5-pro",
             context_window=1_048_576,
             max_output_tokens=65_536,
             capabilities=_RT,
-            input_cost=0.25,
-            output_cost=1.50,
+            input_cost=1.25,
+            output_cost=10.0,
+        ),
+        ModelSpec(
+            id="gemini-2.5-flash",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=0.30,
+            output_cost=2.50,
+        ),
+        ModelSpec(
+            id="gemini-2.5-flash-lite",
+            context_window=1_048_576,
+            max_output_tokens=65_536,
+            capabilities=_RT,
+            input_cost=0.10,
+            output_cost=0.40,
         ),
         # --- Nano Banana (Gemini image generation via generateContent) ---
         ModelSpec(
-            id="gemini-3.1-flash-image-preview",
-            context_window=1_048_576,
-            max_output_tokens=8_192,
+            id="gemini-3.1-flash-image",
+            context_window=131_072,
+            max_output_tokens=32_768,
             capabilities=_IMG,
+            input_cost=0.50,
+            output_cost=3.0,
         ),
         ModelSpec(
-            id="gemini-3-pro-image-preview",
-            context_window=1_048_576,
-            max_output_tokens=8_192,
+            id="gemini-3.1-flash-lite-image",
+            context_window=65_536,
+            max_output_tokens=4_096,
+            capabilities=_IMG_TOOL,
+            input_cost=0.25,
+            output_cost=1.50,
+        ),
+        ModelSpec(
+            id="gemini-3-pro-image",
+            context_window=65_536,
+            max_output_tokens=32_768,
             capabilities=_IMG,
+            input_cost=2.0,
+            output_cost=12.0,
+        ),
+        ModelSpec(
+            id="gemini-2.5-flash-image",
+            context_window=65_536,
+            max_output_tokens=32_768,
+            capabilities=_IMG_25,
+            input_cost=0.30,
+            output_cost=2.50,
         ),
     }
 )
-
-
-def _get_anthropic_models() -> ModelRegistry:
-    """Get Anthropic models with 'anthropic/' prefix for Vertex AI routing."""
-    from axio_transport_anthropic import ANTHROPIC_MODELS
-
-    return ModelRegistry(
-        {
-            ModelSpec(
-                id=f"anthropic/{spec.id}",
-                context_window=spec.context_window,
-                max_output_tokens=spec.max_output_tokens,
-                capabilities=spec.capabilities,
-                input_cost=spec.input_cost,
-                output_cost=spec.output_cost,
-            )
-            for spec in ANTHROPIC_MODELS.values()
-        }
-    )
 
 
 #: Reasons that say the turn failed. A call streamed inside one is not a request to run it.
@@ -265,9 +340,6 @@ _DEVELOPER_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 # API reference (discovery docs):
 #   https://aiplatform.googleapis.com/$discovery/rest?version=v1
 #   https://aiplatform.googleapis.com/$discovery/rest?version=v1beta1
-
-
-# ── The payload shapes streamGenerateContent sends ───────────────────────────────────────────
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,9 +436,6 @@ def _usage(um: UsageMetadata, *, final: bool = False) -> Usage:
     return usage
 
 
-# ── JSON payload builders (no SDK dependency) ───────────────────────
-
-
 def _build_tools_json(tools: list[Tool[Any]]) -> list[ToolDict]:
     """Convert axio Tool list to Gemini REST API tool declarations."""
     declarations: list[FunctionDeclaration] = []
@@ -376,7 +445,7 @@ def _build_tools_json(tools: list[Tool[Any]]) -> list[ToolDict]:
             {
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": schema,
+                "parametersJsonSchema": schema,
             }
         )
     return [{"functionDeclarations": declarations}]
@@ -595,17 +664,49 @@ def _media_event(part: ContentPart, at: int) -> StreamEvent:
     return ProviderEvent(provider="google", kind="inlineData", data=dict(part.raw), index=at)
 
 
-# ── Transport ───────────────────────────────────────────────────────
+def format_grounded_response(text: str, grounding: dict[str, Any] | None) -> str:
+    """Format grounded response text with markdown sources from groundingMetadata."""
+    chunks = (grounding or {}).get("groundingChunks", [])
+    sources: list[str] = []
+    seen: set[str] = set()
+
+    for chunk in chunks:
+        if isinstance(chunk, dict):
+            web = chunk.get("web")
+            if isinstance(web, dict):
+                uri = str(web.get("uri", "")).strip()
+                title = str(web.get("title", "")).strip()
+                if uri and uri not in seen:
+                    seen.add(uri)
+                    label = title if title else uri
+                    sources.append(f"- [{label}]({uri})")
+
+    clean_text = text.strip()
+    if not clean_text and not sources:
+        return "No search results found."
+
+    if sources:
+        sources_md = "\n".join(sources)
+        return f"{clean_text}\n\nSources:\n{sources_md}" if clean_text else f"Sources:\n{sources_md}"
+
+    return clean_text
 
 
 @dataclass(slots=True)
-class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport):
+class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport, SearchTransport):
+    display_name: ClassVar[str] = "Google GenAI"
+    env_vars: ClassVar[tuple[str, ...]] = ("GEMINI_API_KEY",)
+    default_models: ClassVar[dict[str, str]] = {
+        "chat": "gemini-3.8-flash",
+        "vision": "gemini-3.8-flash",
+    }
+
     name: str = "Google GenAI"
     api_key: str = ""
     vertexai: bool | None = None
     project: str = ""
     location: str = ""
-    model: ModelSpec = field(default_factory=lambda: GENAI_MODELS["gemini-3.1-flash-lite-preview"])
+    model: ModelSpec = field(default_factory=lambda: GENAI_MODELS["gemini-3.8-flash"])
     models: ModelRegistry = field(default_factory=lambda: ModelRegistry(GENAI_MODELS.values()))
     session: aiohttp.ClientSession | None = field(default=None, repr=False, compare=False)
     max_retries: int = 5
@@ -617,6 +718,7 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
     seed: int | None = field(default=None, repr=False)
     safety_settings: list[SafetySettingDict] | None = field(default=None, repr=False)
     debug: bool = False
+    google_search: bool = False
     nudge_on_media_tool_result: bool = True
     max_output_tokens: int | None = field(default=None, repr=False)
     thinking_budget: int | None = field(default=None, repr=False)
@@ -629,14 +731,21 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
     last_usage: Usage | None = field(default=None, repr=False, compare=False)
     # Vertex AI credentials (lazily initialised)
     _credentials: Any = field(default=None, repr=False, compare=False)
-    _anthropic_effort_configured: bool = field(default=False, repr=False, compare=False)
-    _anthropic_effort_requested: str | None = field(default=None, repr=False, compare=False)
+
+    @staticmethod
+    def bind_tools(transport: Any | None) -> None:
+        from . import tools
+
+        if transport is None or tools.transport is None:
+            tools.transport = transport
 
     def __post_init__(self) -> None:
         if isinstance(self.vertexai, str):
             self.vertexai = self.vertexai.lower() in ("true", "1")
         if self.vertexai is None:
             self.vertexai = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
+        if isinstance(self.google_search, str):
+            self.google_search = self.google_search.lower() in ("true", "1")
         if isinstance(self.temperature, str):
             self.temperature = float(self.temperature) if self.temperature else None
         if isinstance(self.top_p, str):
@@ -651,8 +760,6 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
             self.thinking_level = self.thinking_level.upper()
         elif not self.thinking_level:
             self.thinking_level = None
-
-    # ── Auth & URL helpers ──
 
     def _get_api_key(self) -> str:
         return self.api_key or os.environ.get("GEMINI_API_KEY", "")
@@ -715,18 +822,8 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
 
     def configure_effort(self, requested: str | None) -> EffortState:
         level = parse_effort(requested)
-        if self.model.id.startswith("anthropic/"):
-            proxy = self._make_anthropic_proxy(apply_effort=False)
-            state = proxy.configure_effort(level)
-            self.thinking_level = None
-            self.thinking_budget = None
-            self._anthropic_effort_configured = True
-            self._anthropic_effort_requested = level
-            return state
         self.thinking_level = None
         self.thinking_budget = None
-        self._anthropic_effort_configured = False
-        self._anthropic_effort_requested = None
         levels = valid_thinking_levels(self.model.id)
         budget_supported = "gemini-2.5" in self.model.id and Capability.reasoning in self.model.capabilities
         if level is None:
@@ -757,12 +854,9 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
             return EffortState(level, EffortMechanism.native_budget, provider_value=budget, note=note)
         return PromptEffortAdapter().configure_effort(level)
 
-    # ── Generation config ──
-
     def _build_generation_config_json(self) -> GenerationConfig:
         config: GenerationConfig = {
             "maxOutputTokens": self.max_output_tokens or self.model.max_output_tokens,
-            "audioTimestamp": True,
         }
         if self.temperature is not None:
             config["temperature"] = self.temperature
@@ -777,12 +871,14 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
         if self.thinking_level or self.thinking_budget is not None or Capability.reasoning in self.model.capabilities:
             thinking: ThinkingConfig = {"includeThoughts": True}
             levels = valid_thinking_levels(self.model.id)
-            if levels is not None and self.thinking_level is not None:
+            if levels is not None:
                 # Gemini 3+: use thinkingLevel (thinkingBudget is not supported)
-                level = self.thinking_level.upper()
-                if level not in levels:
-                    level = levels[-1]  # fall back to highest supported
-                thinking["thinkingLevel"] = level  # type: ignore[typeddict-item]
+                level = self.thinking_level
+                if level is not None:
+                    level = level.upper()
+                    if level not in levels:
+                        level = levels[-1]  # fall back to highest supported
+                    thinking["thinkingLevel"] = level  # type: ignore[typeddict-item]
             elif self.thinking_budget is not None:
                 # Gemini 2.5: use thinkingBudget (thinkingLevel is not supported)
                 thinking["thinkingBudget"] = self.thinking_budget
@@ -793,44 +889,22 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
             config["responseModalities"] = ["TEXT", "IMAGE"]
         return config
 
-    # ── Streaming ──
-
     def stream(self, messages: list[Message], tools: list[Tool[Any]], system: str) -> AsyncIterator[StreamEvent]:
         if self.model.id.startswith("anthropic/"):
-            return self._stream_anthropic(messages, tools, system)
+            raise StreamError(self.model_selection_error(self.model.id))
         return self._do_stream(messages, tools, system)
 
-    async def _stream_anthropic(
-        self, messages: list[Message], tools: list[Tool[Any]], system: str
-    ) -> AsyncIterator[StreamEvent]:
-        self.last_usage = None
-        proxy = self._make_anthropic_proxy()
-        async for event in proxy.stream(messages, tools, system):
-            yield event
-
-    def _make_anthropic_proxy(self, *, apply_effort: bool = True) -> AnthropicTransport:
-        from axio_transport_anthropic import ANTHROPIC_MODELS, AnthropicTransport
-
-        bare_id = self.model.id.removeprefix("anthropic/")
-        model_spec = ANTHROPIC_MODELS.get(bare_id) or self.model
-        proxy = AnthropicTransport(
-            vertexai=True,
-            project=self.project,
-            location=self.location,
-            model=model_spec,
-            max_retries=self.max_retries,
-            # Both halves of the policy, or a deliberately patient retry became the Anthropic
-            # transport's own default of five seconds.
-            retry_base_delay=self.retry_base_delay,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            top_k=int(self.top_k) if self.top_k is not None else None,
-            thinking_budget=self.thinking_budget,
-            session=self.session,
-        )
-        if apply_effort and self._anthropic_effort_configured:
-            proxy.configure_effort(self._anthropic_effort_requested)
-        return proxy
+    @staticmethod
+    def model_selection_error(model_id: str) -> str:
+        if model_id.startswith("anthropic/"):
+            return (
+                "Claude on Vertex requires axio-transport-anthropic[vertexai]. "
+                "Select anthropic-vertex with model "
+                + model_id.removeprefix("anthropic/")
+                + ". Copy the previous Vertex project and location to that transport. "
+                "Existing settings are preserved; no replacement model is selected."
+            )
+        return f"Unknown Google model {model_id!r}. Select an available Gemini model."
 
     def _build_request_body(
         self, messages: list[Message], tools: list[Tool[Any]], system: str
@@ -839,9 +913,13 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
         body: GenerateContentRequest = {"contents": _build_contents_json(messages, self._thought_signatures)}
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
-        if tools and Capability.image_generation not in self.model.capabilities:
-            # An image model takes no tools, and sending them is a 400.
-            body["tools"] = _build_tools_json(tools)
+        tool_list: list[ToolDict] = []
+        if tools and Capability.tool_use in self.model.capabilities:
+            tool_list.extend(_build_tools_json(tools))
+        if self.google_search:
+            tool_list.append({"googleSearch": {}})
+        if tool_list:
+            body["tools"] = tool_list
         body["generationConfig"] = self._build_generation_config_json()
         if self.safety_settings:
             body["safetySettings"] = self.safety_settings
@@ -1073,12 +1151,49 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
             index=at, tool_use_id=call_id, partial_json=json.dumps(dict(call.args)) if call.args else "{}"
         )
 
-    # ── Image / Veo generation ──
+    async def search(self, query: str, *, model: str | None = None) -> str:
+        """Search the web using Google Search grounding via Gemini."""
+        if self.session is None:
+            async with aiohttp.ClientSession() as session:
+                transport = replace(self, session=session)
+                return await transport.search(query, model=model)
+
+        model_id = model or (self.model.id if Capability.text in self.model.capabilities else "gemini-3.8-flash")
+        model_path = f"publishers/google/models/{model_id}" if self.vertexai else f"models/{model_id}"
+        url = self._build_url(f"{model_path}:generateContent")
+        headers = await self._get_headers()
+
+        body: dict[str, Any] = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": query}],
+                }
+            ],
+            "tools": [{"googleSearch": {}}],
+        }
+        if self.safety_settings:
+            body["safetySettings"] = self.safety_settings
+
+        async with self.session.post(url, json=body, headers=headers) as resp:
+            if resp.status != 200:
+                error_text = await resp.text()
+                raise StreamError(f"Gemini search {resp.status}: {error_text[:1000]}")
+            data = await resp.json()
+
+        candidates = data.get("candidates", [])
+        if not candidates:
+            return "No search results found."
+
+        cand = candidates[0]
+        parts = cand.get("content", {}).get("parts", [])
+        text = "".join(part.get("text", "") for part in parts if isinstance(part, dict) and "text" in part)
+        return format_grounded_response(text, cand.get("groundingMetadata"))
 
     async def generate_images(self, prompt: str, *, model: str | None = None, n: int = 1) -> list[bytes]:
         """Generate images via Gemini Nano Banana (generateContent with IMAGE response modality)."""
         assert self.session is not None, "aiohttp session required"
-        model_id = model or "gemini-3-pro-image-preview"
+        model_id = model or "gemini-3-pro-image"
         return await self._generate_images_gemini(prompt, model_id=model_id, n=n)
 
     async def _generate_images_gemini(self, prompt: str, *, model_id: str, n: int) -> list[bytes]:
@@ -1191,8 +1306,6 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
                         logger.warning("Veo video download failed: %d", resp.status)
         return results
 
-    # ── Model listing ──
-
     async def fetch_models(self) -> None:
         """Fetch available Gemini models.
 
@@ -1261,12 +1374,6 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
             logger.warning("fetch_models failed, using defaults", exc_info=True)
             self.models = GENAI_MODELS
 
-        if self.vertexai:
-            for spec in _get_anthropic_models().values():
-                self.models[spec.id] = spec
-
-    # ── Serialization ──
-
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
             "name": self.name,
@@ -1305,6 +1412,8 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
                 d[k] = v
         if self.safety_settings:
             d["safety_settings"] = self.safety_settings
+        if self.google_search:
+            d["google_search"] = True
         return d
 
     @classmethod
@@ -1341,12 +1450,16 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport)
             thinking_level=data.get("thinking_level"),
             service_tier=data.get("service_tier"),
             media_resolution=data.get("media_resolution"),
+            google_search=bool(data.get("google_search", False)),
         )
 
 
 @dataclass(slots=True)
 class VertexAITransport(GoogleTransport):
-    """GoogleTransport pre-configured for Vertex AI (includes Anthropic models)."""
+    """GoogleTransport pre-configured for Gemini on Vertex AI."""
+
+    display_name: ClassVar[str] = "Google Vertex AI"
+    env_vars: ClassVar[tuple[str, ...]] = ("GOOGLE_GENAI_USE_VERTEXAI",)
 
     name: str = "Google Vertex AI"
     vertexai: bool | None = True

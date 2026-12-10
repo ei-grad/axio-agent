@@ -46,10 +46,13 @@ async def main() -> None:
     transport = GeminiLiveTransport()
 
     async with (
-        RealtimeAgent(system="You are a helpful assistant.", transport=transport) as agent,
+        RealtimeAgent(
+            system="You are a helpful assistant.", transport=transport
+        ) as agent,
         Microphone() as mic,
         Speaker() as spk,
     ):
+
         async def send_mic() -> None:
             async for chunk in mic:
                 await agent.send(chunk)
@@ -123,6 +126,7 @@ from axio_audio import DuplexAudio
 from axio.events import AudioOutputDelta
 
 async with DuplexAudio(sample_rate=48000, chunk_ms=20) as duplex:
+
     async def consume_mic() -> None:
         async for chunk in duplex.mic_chunks():
             await agent.send(chunk)
@@ -177,12 +181,21 @@ agent = RealtimeAgent(
 | `input_audio_format` | `"audio/pcm;rate=16000"` | Audio format sent to the model |
 | `output_audio_format` | `"audio/pcm;rate=24000"` | Audio format received from the model |
 | `raise_on_error` | `True` | Re-raise exceptions from `Error` events; set `False` to handle them in-loop |
+| `close_timeout` | `5.0` | Positive finite bound for shutdown and tool cleanup |
+
+Calls in one turn execute concurrently through the usual `Tool` validation and
+guards. Their `ToolResult` events appear as they finish. Transports implementing
+`RealtimeToolBatch` receive one group of `RealtimeToolResponse` values, so OpenAI
+creates one continuation after all results. Other transports retain individual
+delivery. Invalid argument JSON never runs a handler. Closing cancels tools and
+closes the socket concurrently; cancelled callers leave cleanup running, and
+uncooperative tasks cause a bounded `TimeoutError`.
 
 ## Handling interruptions
 
 When the user starts speaking while the assistant is talking, the model signals
-a `SpeechStarted` event. Call `agent.interrupt()` to cancel in-flight tool tasks
-and tell the session to stop generating:
+a `SpeechStarted` event. The agent immediately invalidates in-flight tool work.
+Call `agent.interrupt()` to also tell the session to stop generating:
 
 ```python
 from axio.events import AudioOutputDelta, SpeechStarted
@@ -190,8 +203,8 @@ from axio.events import AudioOutputDelta, SpeechStarted
 async for ev in agent.events():
     match ev:
         case SpeechStarted():
-            spk.stop()                 # clear speaker buffer
-            await agent.interrupt()    # cancel tools, stop generation
+            spk.stop()  # clear speaker buffer
+            await agent.interrupt()  # cancel tools, stop generation
         case AudioOutputDelta(data=pcm):
             spk.feed(pcm)
 ```
@@ -222,7 +235,10 @@ For Vertex AI, use `VertexLiveTransport` and optionally call
 `probe_nearest_live_region()` to pick the fastest available region:
 
 ```python
-from axio_transport_google.realtime import VertexLiveTransport, probe_nearest_live_region
+from axio_transport_google.realtime import (
+    VertexLiveTransport,
+    probe_nearest_live_region,
+)
 
 region = await probe_nearest_live_region()
 transport = VertexLiveTransport(location=region, auto_region=True)
@@ -237,3 +253,26 @@ The repository includes two complete examples:
 - [`examples/realtime_chat/`](https://github.com/mosquito/axio-agent/tree/master/examples/realtime_chat) -
   full-featured voice chat with echo cancellation, volume metering, interruption
   handling, and Playwright-based screenshot tool
+
+## OpenAI API speech and Realtime GA
+
+OpenAI Realtime uses the same `RealtimeAgent` / `DuplexAudio` architecture as
+Gemini, but requires 24 kHz PCM16 mono input and output. Set
+`RealtimeAgent(input_audio_format="audio/pcm;rate=24000", ...)` and configure the
+microphone to 24000 Hz (or actually resample before sending). The generic agent's
+16 kHz default remains unchanged for Gemini. `examples/realtime_chat/chat.py`
+already selects provider-specific rates.
+
+The OpenAI transport waits for the session configuration acknowledgement before
+returning from `connect()`. It accepts ordered text/image messages, exposes final
+transcripts with item/response IDs, and supports explicit truncation of unplayed
+audio through `RealtimeAgent.truncate()`. The application still owns speaker
+queue clearing and measurement of played duration. See the
+[OpenAI package guide](https://github.com/mosquito/axio-agent/tree/master/axio-transport-openai#camera-frames-and-interrupted-playback)
+for the complete playback and archive contract.
+
+For file-based voice turns, the exported `OpenAISTTTransport` and
+`OpenAITTSTransport` can wrap any text `Agent`, including subscription-backed
+ChatGPT. This is **explicit composition with separately API-billed speech**, not
+subscription audio support or billing fallback. See
+`examples/realtime_chat/speech_pipeline.py` and the OpenAI package README.

@@ -6,6 +6,7 @@ import os
 from axio.blocks import AudioBlock, AudioMediaType, ImageBlock, ImageMediaType, TextBlock, VideoBlock, VideoMediaType
 from axio.exceptions import HandlerError
 from axio.field import StrictStr
+from axio.tool_access import file_access, tool_access
 
 type ReadFileResult = str | list[TextBlock | ImageBlock | AudioBlock | VideoBlock]
 type MediaFileContent = list[TextBlock | ImageBlock | AudioBlock | VideoBlock]
@@ -136,6 +137,7 @@ def _read_text(
     return result
 
 
+@tool_access(file_access("read", "path"))
 async def read_file(
     path: StrictStr,
     max_chars: int | None = None,

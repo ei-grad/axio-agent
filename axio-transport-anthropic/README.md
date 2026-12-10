@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/axio-transport-anthropic)](https://pypi.org/project/axio-transport-anthropic/)
 [![Python](https://img.shields.io/pypi/pyversions/axio-transport-anthropic)](https://pypi.org/project/axio-transport-anthropic/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/mosquito/axio-agent/blob/main/LICENSE)
 
 Anthropic Claude transport for [axio](https://github.com/mosquito/axio-agent).
 
@@ -47,6 +47,7 @@ from axio import Agent
 from axio.context import MemoryContextStore
 from axio_transport_anthropic import AnthropicTransport, ANTHROPIC_MODELS
 
+
 async def main() -> None:
     async with aiohttp.ClientSession() as session:
         transport = AnthropicTransport(
@@ -57,6 +58,7 @@ async def main() -> None:
         agent = Agent(system="You are helpful.", tools=[], transport=transport)
         ctx = MemoryContextStore()
         print(await agent.run("Hello!", ctx))
+
 
 asyncio.run(main())
 ```
@@ -112,3 +114,16 @@ All of these support text, vision, reasoning and tool use.
 ## License
 
 MIT
+
+
+## Vertex entry point
+
+Install `axio-transport-anthropic[vertexai]` to use Claude through Vertex without
+the Google transport package. Select `--transport anthropic-vertex` in REPL, or
+Anthropic Vertex AI in TUI. Set `GOOGLE_CLOUD_PROJECT` and optionally
+`GOOGLE_CLOUD_LOCATION`, or enter project and location in TUI settings.
+`axio_transport_anthropic.VertexAITransport` also accepts these fields directly.
+This entry point requires explicit selection and uses Google ADC.
+
+When migrating from Google Vertex, remove `anthropic/` from the model ID and
+copy project and location. Existing Google settings remain unchanged.

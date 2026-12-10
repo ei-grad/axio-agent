@@ -7,7 +7,7 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, ClassVar
 
 from axio.effort import EFFORT_LEVELS, EffortMechanism, EffortState, PromptEffortAdapter, parse_effort
 from axio.exceptions import StreamError
@@ -172,8 +172,18 @@ def _merge_provider_routing(raw: object, model_id: str, pinned_provider: str | N
     return routing
 
 
+_DYNAMIC_MODEL_VARIANTS = frozenset({"online", "nitro", "floor", "exacto"})
+
+
 @dataclass(slots=True)
 class OpenRouterTransport(ThinkingMixin, ChatCompletionsTransport):
+    display_name: ClassVar[str] = "OpenRouter"
+    env_vars: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
+    supports_temperature: ClassVar[bool] = False
+    supports_max_tokens: ClassVar[bool] = True
+    supports_debug: ClassVar[bool] = False
+    supports_thinking: ClassVar[bool] = True
+
     name: str = "OpenRouter"
     api_key: str = field(default_factory=lambda: os.environ.get("OPENROUTER_API_KEY", ""))
     base_url: str = "https://openrouter.ai/api/v1"
@@ -256,7 +266,7 @@ class OpenRouterTransport(ThinkingMixin, ChatCompletionsTransport):
     def resolve_model(self, model_id: str) -> ModelSpec:
         """Resolve ``[<lab>/]<model>[:tier][@<provider>]``.
 
-        The tier (``:nitro``, ``:free``) is OpenRouter's own routing suffix and
+        The tier (``:nitro``, ``:online``) is OpenRouter's own routing suffix and
         the registry may not list the variant, so its metadata comes from the
         base model. The ``@provider`` suffix is ours: it is not part of any
         model id, it pins serving to one provider and is peeled off into
@@ -267,8 +277,8 @@ class OpenRouterTransport(ThinkingMixin, ChatCompletionsTransport):
         try:
             spec = self.models[base_id]
         except KeyError:
-            stripped, sep, _tier = base_id.rpartition(":")
-            if not sep or not stripped:
+            stripped, sep, tier = base_id.rpartition(":")
+            if not sep or not stripped or tier not in _DYNAMIC_MODEL_VARIANTS:
                 raise KeyError(model_id) from None
             try:
                 spec = self.models[stripped]

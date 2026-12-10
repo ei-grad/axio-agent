@@ -7,8 +7,10 @@ import sys
 import tempfile
 
 from axio.exceptions import HandlerError
+from axio.tool_access import Access, tool_access
 
 
+@tool_access(lambda arguments: (Access("execute", arguments.get("cwd", ".")),))
 async def run_python(
     code: str,
     cwd: str = ".",

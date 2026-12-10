@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 import aiohttp
 from axio.models import ModelRegistry
@@ -47,6 +47,9 @@ class CustomChatCompletionsTransport(ChatCompletionsTransport):
     with ``name``, ``base_url``, ``api_key``, and ``models`` populated from the JSON
     config.  Supports JSON round-trip via :meth:`to_dict` / :meth:`from_dict`.
     """
+
+    display_name: ClassVar[str] = "OpenAI-compatible"
+    env_vars: ClassVar[tuple[str, ...]] = ()
 
     base_url: str = ""  # override the generic OpenAI-compatible default
     models: ModelRegistry = field(default_factory=ModelRegistry)  # empty default

@@ -115,7 +115,7 @@ class TestSubAgent:
 
         parent_tool: Tool[Any] = Tool(name="foreground_only", handler=foreground_only, detachable=False)
         app = AgentApp()
-        app._chat_context_ = MemoryContextStore()  # type: ignore[assignment]
+        app._chat_context_ = MemoryContextStore()
         app._agent = self._make_agent(StubTransport(), tools=[parent_tool])
 
         sub_agent, _ = await app._make_subagent()

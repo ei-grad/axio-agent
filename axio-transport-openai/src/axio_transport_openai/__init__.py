@@ -43,10 +43,42 @@ from axio.schema import strip_title
 from axio.tool import Tool
 from axio.transport import CompletionTransport, EmbeddingTransport
 from axio.types import StopReason, Usage, stop_reason_from
-from axio_responses import Responses, convert_messages, convert_tools
+from axio_responses import Responses, ResponsesAPIError, convert_messages, convert_tools, request_id
 from axio_sse import EventTooLarge, MalformedPayload, Payload, Wire, payloads
 
-from .realtime import OpenAIRealtimeSession, OpenAIRealtimeTransport  # noqa: F401
+from .audio import AudioAPI, OpenAISTTTransport, OpenAITTSTransport
+from .chatgpt import ChatGPTTransport
+from .chatgpt_images import ChatGPTImageTransport
+from .chatgpt_models import CHATGPT_IMAGE_MODELS, ChatGPTImageModel
+from .chatgpt_tools import ChatGPTImageTools
+from .realtime import OpenAIRealtimeSession, OpenAIRealtimeTransport
+
+__all__ = (
+    "CHATGPT_IMAGE_MODELS",
+    "OPENAI_MODELS",
+    "AudioAPI",
+    "ChatCompletionsTransport",
+    "ChatGPTImageModel",
+    "ChatGPTImageTools",
+    "ChatGPTImageTransport",
+    "ChatGPTTransport",
+    "ChunkChoice",
+    "ChunkDelta",
+    "ChunkError",
+    "ChunkUsage",
+    "CompletionChunk",
+    "CompletionDetails",
+    "OpenAIRealtimeSession",
+    "OpenAIRealtimeTransport",
+    "OpenAITransport",
+    "OpenAISTTTransport",
+    "OpenAITTSTransport",
+    "PromptDetails",
+    "ThinkingMixin",
+    "ThinkTagParser",
+    "ToolCall",
+    "ToolFunction",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +90,16 @@ _TT = frozenset({Capability.text, Capability.tool_use})
 
 OPENAI_MODELS: ModelRegistry = ModelRegistry(
     {
-        # GPT-5.6 family (latest, 9 July 2026). The tiers differ only in price, except
+        # https://developers.openai.com/api/docs/models/gpt-6-luna
+        ModelSpec(
+            id="gpt-6-luna",
+            context_window=1_050_000,
+            max_output_tokens=128_000,
+            capabilities=_VRT,
+            input_cost=0.10,
+            output_cost=0.50,
+        ),
+        # GPT-5.6 family (9 July 2026). The tiers differ only in price, except
         # gpt-5.6-cyber, which has a smaller window.
         ModelSpec(
             id="gpt-5.6",
@@ -282,18 +323,27 @@ def _chat_messages(messages: list[Message], system: str) -> list[dict[str, Any]]
     if system:
         result.append({"role": "system", "content": system})
 
+    # Map tool_use id -> tool name. Some strict backends (e.g. Kimi K3) refuse a
+    # `tool` message that carries only a tool_call_id and can't be matched to the
+    # preceding assistant tool_call by order; a `name` lets them resolve it.
+    tool_names = {
+        b.id: b.name for m in messages if m.role == "assistant" for b in m.content if isinstance(b, ToolUseBlock)
+    }
+
     for msg in messages:
         if msg.role == "user":
             tool_results = [b for b in msg.content if isinstance(b, ToolResultBlock)]
             if tool_results:
                 for tr in tool_results:
-                    result.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tr.tool_use_id,
-                            "content": _extract_tool_result_text(tr),
-                        }
-                    )
+                    tool_entry: dict[str, Any] = {
+                        "role": "tool",
+                        "tool_call_id": tr.tool_use_id,
+                        "content": _extract_tool_result_text(tr),
+                    }
+                    name = tool_names.get(tr.tool_use_id)
+                    if name is not None:
+                        tool_entry["name"] = name
+                    result.append(tool_entry)
                 # Chat Completions API doesn't support images in tool messages,
                 # so inject them as a follow-up user message.
                 image_parts = _collect_tool_result_images(tool_results, effective_input_provenance(msg))
@@ -553,6 +603,13 @@ def _number[T: (int, float)](data: dict[str, Any], key: str, as_type: Callable[[
 @dataclass(slots=True)
 class OpenAITransport(CompletionTransport, EmbeddingTransport):
     stream_path: ClassVar[str] = "responses"
+    display_name: ClassVar[str] = "OpenAI"
+    env_vars: ClassVar[tuple[str, ...]] = ("OPENAI_API_KEY",)
+    supports_temperature: ClassVar[bool] = False
+    supports_max_tokens: ClassVar[bool] = False
+    supports_debug: ClassVar[bool] = False
+    supports_thinking: ClassVar[bool] = False
+
     name: str = "OpenAI"
     #: Which endpoint this server speaks. ``"responses"`` is the one that takes function tools and
     #: reasoning together, and OpenAI recommends it for new work. Left unset it follows
@@ -719,7 +776,7 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
 
     async def _parse_responses(self, resp: aiohttp.ClientResponse) -> AsyncIterator[StreamEvent]:
         """Read one Responses stream. The vocabulary lives in axio-responses."""
-        turn = Responses()
+        turn = Responses(status=resp.status, request_id=request_id(resp.headers))
         try:
             async for made in turn.over(resp.content.iter_any(), until="[DONE]"):
                 yield made
@@ -884,9 +941,10 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
                         return
 
                     body = await resp.text()
-                    if is_retryable(resp.status):
+                    error = ResponsesAPIError.from_http(body, status=resp.status, headers=resp.headers)
+                    if error.retryable:
                         retry_resp = resp
-                        last_exc = StreamError(f"OpenAI API error {resp.status}: {body}")
+                        last_exc = error
                         logger.warning(
                             "Retryable HTTP %d (attempt %d/%d): %s",
                             resp.status,
@@ -896,7 +954,7 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
                         )
                     else:
                         logger.error("HTTP %d from %s: %s", resp.status, url, body)
-                        raise StreamError(f"OpenAI API error {resp.status}: {body}")
+                        raise error
             except aiohttp.ClientError as exc:
                 last_exc = StreamError(str(exc))
                 logger.warning("Connection error (attempt %d/%d): %s", attempt, self.max_retries, exc)
@@ -1057,6 +1115,16 @@ class ThinkingMixin:
 
     thinking: bool  # declared in the concrete dataclass subclass
 
+    def describe_thinking(self) -> str:
+        return f"Thinking: {'on' if self.thinking else 'off'}. Valid levels: on, off, default."
+
+    def configure_thinking(self, value: str) -> str:
+        setting = value.lower()
+        if setting not in {"on", "off", "default"}:
+            raise ValueError("This transport accepts thinking on, off, or default.")
+        setattr(self, "thinking", setting == "on")
+        return self.describe_thinking()
+
     def build_payload(self, messages: list[Message], tools: list[Tool[Any]], system: str) -> dict[str, Any]:
         payload: dict[str, Any] = super().build_payload(messages, tools, system)  # type: ignore[misc]
         if self.thinking and Capability.reasoning in self.model.capabilities and "enable_thinking" not in payload:  # type: ignore[attr-defined]
@@ -1081,13 +1149,3 @@ from . import chat as _chat  # noqa: E402
 
 _chat.OPENAI_MODELS = OPENAI_MODELS
 ChatCompletionsTransport = _chat.ChatCompletionsTransport
-
-__all__ = [
-    "OPENAI_MODELS",
-    "ChatCompletionsTransport",
-    "OpenAIRealtimeSession",
-    "OpenAIRealtimeTransport",
-    "OpenAITransport",
-    "ThinkTagParser",
-    "ThinkingMixin",
-]
