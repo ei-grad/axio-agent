@@ -373,7 +373,10 @@ two server modes. In single-model mode, model metadata comes from
 `/v1/models`. Use `--alias <stable-name>` when starting `llama-server`;
 otherwise the model ID is normally its GGUF path. Runtime `n_ctx` from `/props`
 takes priority over the training context published in model metadata. A
-positive server `n_predict` limits the advertised output size.
+positive server `n_predict` limits the advertised output size. Without one
+(llama-server's default is `-1`), the output may use the whole context, and each
+request asks for what still fits beside its prompt. Set `max_output_tokens` on
+the transport (`axio-repl --max-tokens`) to cap it further.
 
 In router mode, discovery first reads native `/models`, then reads
 `/props?model=<id>&autoload=false` only for entries already in `loaded` or

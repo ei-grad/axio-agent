@@ -372,16 +372,20 @@ point where our own estimate stops being worth trusting.
 """
 
 
-def _fit_output_limit(payload: dict[str, Any], model: ModelSpec) -> int:
+def _fit_output_limit(payload: dict[str, Any], model: ModelSpec, ceiling: int | None = None) -> int:
     """Ask for the output that still fits beside the prompt, not for the maximum.
 
     ``max_output_tokens`` is what the model can produce given an empty prompt.
     Sent verbatim it is a reservation, and providers reject the request when the
     reservation plus the prompt exceeds the window - which is guaranteed for the
     many models whose declared output limit is the window itself.
+
+    ``ceiling`` is a caller's own limit. It replaces the model's declared one and
+    is fitted beside the prompt the same way.
     """
+    limit = ceiling or model.max_output_tokens
     if not model.context_window:
-        return model.max_output_tokens
+        return limit
     prompt = json.dumps(
         [payload.get("instructions"), payload.get("messages", payload.get("input")), payload.get("tools")],
         ensure_ascii=False,
@@ -391,8 +395,8 @@ def _fit_output_limit(payload: dict[str, Any], model: ModelSpec) -> int:
         # Asking for a sliver would truncate the answer mid-sentence over a
         # window that may not be real. Ask for the declared maximum and let the
         # provider answer with numbers it actually knows.
-        return model.max_output_tokens
-    return min(model.max_output_tokens, remaining)
+        return limit
+    return min(limit, remaining)
 
 
 @dataclass(slots=True)
@@ -410,6 +414,9 @@ class _OpenAIHTTPTransport(CompletionTransport, EmbeddingTransport):
     retry_base_delay: float = 5.0
     extra_params: Mapping[str, Any] = field(default=MappingProxyType({}), repr=False)
     reasoning_effort: str | None = field(default=None, repr=False)
+    #: The caller's output limit per request, in place of the model's declared one. axio-repl sets
+    #: it from ``--max-tokens``, ``runtime.max_tokens`` and ``/max-tokens``.
+    max_output_tokens: int | None = field(default=None, repr=False)
     stream_path: ClassVar[str]
 
     def __post_init__(self) -> None:
@@ -644,7 +651,7 @@ class ChatCompletionsTransport(_OpenAIHTTPTransport):
         if tools:
             payload["tools"] = _convert_tools(tools)
 
-        payload["max_completion_tokens"] = _fit_output_limit(payload, self.model)
+        payload["max_completion_tokens"] = _fit_output_limit(payload, self.model, self.max_output_tokens)
 
         if self.extra_params:
             payload.update(self.extra_params)

@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 LLAMA_CPP_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_CONTEXT_WINDOW = 4_096
-DEFAULT_MAX_OUTPUT_TOKENS = 4_096
 
 _UNSET_MODEL = ModelSpec(
     id="<not initialized: call fetch_models() first>",
@@ -118,8 +117,10 @@ def _parse_model(entry: Mapping[str, Any], props: Mapping[str, Any]) -> ModelSpe
         or _positive_int(entry.get("n_ctx_train"))
         or DEFAULT_CONTEXT_WINDOW
     )
+    # llama-server publishes n_predict = -1 when only the context bounds generation. The request
+    # builder then fits each request's budget beside its own prompt.
     n_predict = _positive_int(params.get("n_predict"))
-    max_output_tokens = min(n_predict or DEFAULT_MAX_OUTPUT_TOKENS, context_window)
+    max_output_tokens = min(n_predict or context_window, context_window)
 
     return ModelSpec(
         id=model_id,

@@ -11,8 +11,10 @@ from typing import Any
 import aiohttp
 import pytest
 from aiohttp import web
+from axio.blocks import TextBlock
 from axio.events import IterationEnd, ReasoningDelta, StreamEvent, TextDelta
 from axio.exceptions import StreamError
+from axio.messages import Message
 from axio.models import Capability, ModelRegistry, ModelSpec
 from textual.app import App
 from textual.widgets import Input
@@ -217,6 +219,61 @@ async def test_training_context_and_conservative_output_are_fallbacks(
 
     assert transport.model.context_window == 3_000
     assert transport.model.max_output_tokens == 3_000
+
+
+async def test_unlimited_n_predict_budgets_output_from_the_remaining_context(
+    fake_server: tuple[FakeLlamaCppServer, str],
+    transport: LlamaCppTransport,
+) -> None:
+    # llama-server's default `n_predict = -1` bounds generation only by the context. A fixed
+    # 4096-token request cap cut a reasoning model off before it reached its first tool call.
+    server, _ = fake_server
+    server.single_response = {"data": [{"id": "qwen", "meta": {"n_ctx": 131_072}}]}
+    server.single_props = _props(n_ctx=131_072, n_predict=-1)
+
+    await transport.fetch_models()
+
+    assert transport.model.max_output_tokens == 131_072
+    prompt = "x" * 40_000
+    payload = transport.build_payload([Message(role="user", content=[TextBlock(text=prompt)])], [], "system")
+    budget = payload["max_completion_tokens"]
+    assert 100_000 < budget < 131_072 - len(prompt) // 4
+
+
+async def test_configured_output_limit_caps_the_request(
+    fake_server: tuple[FakeLlamaCppServer, str],
+    transport: LlamaCppTransport,
+) -> None:
+    # `axio-repl --max-tokens`, `runtime.max_tokens` and `/max-tokens` set this attribute.
+    server, _ = fake_server
+    server.single_response = {"data": [{"id": "qwen"}]}
+    server.single_props = _props(n_ctx=131_072, n_predict=-1)
+    await transport.fetch_models()
+    messages = [Message(role="user", content=[TextBlock(text="hi")])]
+
+    transport.max_output_tokens = 16_384
+
+    assert transport.build_payload(messages, [], "")["max_completion_tokens"] == 16_384
+    assert transport.output_token_limit(messages, [], "") == 16_384
+
+    transport.max_output_tokens = None
+
+    assert transport.build_payload(messages, [], "")["max_completion_tokens"] > 16_384
+
+
+async def test_configured_output_limit_still_fits_beside_the_prompt(
+    fake_server: tuple[FakeLlamaCppServer, str],
+    transport: LlamaCppTransport,
+) -> None:
+    server, _ = fake_server
+    server.single_response = {"data": [{"id": "qwen"}]}
+    server.single_props = _props(n_ctx=32_768, n_predict=-1)
+    await transport.fetch_models()
+    transport.max_output_tokens = 30_000
+
+    payload = transport.build_payload([Message(role="user", content=[TextBlock(text="x" * 40_000)])], [], "")
+
+    assert payload["max_completion_tokens"] < 32_768 - 40_000 // 4
 
 
 async def test_missing_output_and_template_metadata_does_not_imply_text(

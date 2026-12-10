@@ -208,7 +208,7 @@ class OpenAITransport(_OpenAIHTTPTransport):
             payload["parallel_tool_calls"] = True
         if self.reasoning_effort and Capability.reasoning in self.model.capabilities:
             payload["reasoning"] = {"effort": self.reasoning_effort}
-        payload["max_output_tokens"] = _fit_output_limit(payload, self.model)
+        payload["max_output_tokens"] = _fit_output_limit(payload, self.model, self.max_output_tokens)
         if self.extra_params:
             payload.update(self.extra_params)
         return payload
