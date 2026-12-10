@@ -51,7 +51,7 @@ class _BrokenTransportEntryPoint:
 
 class _WorkingTransportEntryPoint:
     name = "nebius"
-    factory = object()
+    factory = type("WorkingTransport", (), {})
 
     @classmethod
     def load(cls) -> object:

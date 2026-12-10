@@ -32,6 +32,45 @@ uv run axio-repl
 axio-repl
 ```
 
+Without `--transport`, the REPL takes the first installed transport, in entry
+point order, whose catalogue entry allows automatic selection and whose
+credentials are present (usually an API key variable such as `OPENAI_API_KEY`).
+Account transports, `llama-cpp` and `openai-custom` are never picked
+automatically. When nothing qualifies, the REPL names the variables it checked,
+the account transports, and any transport package that failed to load, then exits.
+
+## Account transports
+
+`chatgpt` (from `axio-transport-openai`) and `antigravity` (from
+`axio-transport-google`) use a subscription account instead of an API key:
+
+```bash
+axio-repl --transport chatgpt --model gpt-6-luna --effort low
+axio-repl --transport antigravity --account ACCOUNT_ID
+```
+
+If no account is saved, startup asks whether to sign in and runs the browser
+authorization before the terminal interface starts; piped input never prompts.
+`--account ID` pins a saved account for the session and `--credentials PATH`
+selects another credential file. The account closes when the REPL exits.
+
+`/model` switches within the active account's catalogue. `/effort` maps onto the
+model's advertised reasoning levels where the transport publishes them (ChatGPT);
+otherwise it uses the prompt fallback. These transports reject
+`--transport-base-url`, `--transport-api-key-env`, and any of `--temperature`,
+`--max-tokens` or `--debug` they do not support; the matching commands report
+that the setting is unsupported.
+
+`/account` lists saved accounts and marks the active one. `/account ID` opens
+another saved account, switches to that account's default model, and clears the
+conversation history. `/logout` signs the active account out and
+clears the history. Sign-in needs the terminal, which the REPL's input editor
+owns, so `/login` does not sign in: use `axio-chatgpt login` or
+`axio-antigravity login` from another shell, then `/account ID`. Account
+commands entered during a turn wait for the turn boundary, except a bare
+`/account` or `/login`. Background agents started before a switch keep the
+account they started with.
+
 ## Platform and terminal model
 
 `axio-repl` is POSIX-only. Interactive mode requires a terminal with POSIX
@@ -373,6 +412,8 @@ axio-repl --transport openai "write tests for src/auth.py"
 | `--sandbox-datasets` | none | Host directory mounted read-only at `/datasets` |
 | `--sandbox-ca-cert` | none | Full CA bundle (system roots plus interception CA) mounted read-only for common clients |
 | `--tools` | all | `all`, `none`, or a comma-separated tool whitelist |
+| `--account ID` | saved selection | Account for `chatgpt` or `antigravity` |
+| `--credentials PATH` | transport default | Credential file for an account transport |
 | `--mcp-config PATH` | none | Additional MCP configuration file, applied last; repeatable |
 | `--isolated` | off | Skip automatic `AGENTS.md`, skill directories and MCP files |
 | `--project-root PATH` | Git root | Project root containing the working directory |
@@ -555,6 +596,9 @@ not converted into pending user messages.
 | `/mcp reload` | Reread MCP configuration and reconnect the servers |
 | `/skills` | List local and MCP skills |
 | `/skills reload` | Rescan local skill directories |
+| `/account [ID]` | List accounts, or switch to a saved account (account transports) |
+| `/login` | Explain how to sign in (account transports) |
+| `/logout` | Sign the active account out and clear history (account transports) |
 | `/help` | List all tools and commands |
 | `/quit`, `/exit`, `/q` | Exit the REPL |
 

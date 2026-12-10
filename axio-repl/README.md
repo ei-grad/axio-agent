@@ -370,6 +370,8 @@ turn boundary; it never becomes a pending conversation message.
 | `/mcp`               | Show MCP server states and tool counts          |
 | `/mcp reload`        | Reread MCP configuration and reconnect servers  |
 | `/skills [reload]`   | List local and MCP skills; rescan local ones    |
+| `/account [ID]`      | List or switch accounts (account transports)    |
+| `/logout`            | Sign out the active account (account transports) |
 | `/quit` `/exit` `/q` | Exit the REPL                                   |
 
 ## Foreground and background agents
@@ -482,6 +484,10 @@ The REPL picks the first transport whose required environment variable is set:
 | `codex`          | *(API key varies)*             | `axio-transport-codex`     |
 
 Use `--transport <name>` to force a specific transport regardless of env vars.
+`llama-cpp` and `openai-custom` need `--transport` and `--transport-base-url`.
+The subscription transports `chatgpt` and `antigravity` are never auto-selected:
+start with `--transport chatgpt` (or `antigravity`), sign in when asked, and use
+`/account [ID]` and `/logout` in the session.
 
 ## Capability-Aware System Prompt
 

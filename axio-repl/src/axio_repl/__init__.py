@@ -67,6 +67,7 @@ from axio.models import Capability, ModelSpec
 from axio.tool import Tool
 from axio.tool_args import ToolArgStream
 from axio.tool_result_limit import ToolResultLimit
+from axio.transport import TransportEntry
 from axio.types import INCOMPLETE
 from axio_tools_agents.monitoring import monitor
 from axio_tools_agents.peers import (
@@ -142,6 +143,7 @@ from axio_tools_local.skills import LocalSkills
 from axio_tools_local.write_file import write_file
 
 from axio_repl import _agent_config, _history, _journal, _panel, _sandbox, _search, _version
+from axio_repl._accounts import AccountCommands, AccountTransport
 from axio_repl._coordinator import (
     ClaimBatch,
     ContextArrival,
@@ -288,16 +290,16 @@ TOOLS: list[Tool[Any]] = [
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _TransportDiscovery:
-    available: dict[str, Callable[..., Any]]
+    available: dict[str, TransportEntry]
     failures: dict[str, Exception]
 
 
 def _discover_transports() -> _TransportDiscovery:
-    available: dict[str, Callable[..., Any]] = {}
+    available: dict[str, TransportEntry] = {}
     failures: dict[str, Exception] = {}
     for ep in entry_points(group="axio.transport"):
         try:
-            factory = ep.load()
+            entry = TransportEntry.from_target(ep.name, ep.load())
         except Exception as exc:
             # Entry points execute arbitrary plugin imports, so their import-time exception types
             # cannot be enumerated. Keep discovery isolated while retaining the exact failure.
@@ -305,7 +307,7 @@ def _discover_transports() -> _TransportDiscovery:
             if ep.name not in available:
                 failures[ep.name] = exc
         else:
-            available[ep.name] = factory
+            available[ep.name] = entry
             failures.pop(ep.name, None)
     return _TransportDiscovery(available=available, failures=failures)
 
@@ -316,22 +318,8 @@ def _transport_load_error(name: str, error: Exception) -> str:
     return f"Failed to load transport {name!r}: {type(error).__name__}{suffix}"
 
 
-_TRANSPORT_ENV_VARS: dict[str, list[str]] = {
-    "google": ["GEMINI_API_KEY"],
-    "google-vertex": ["GOOGLE_GENAI_USE_VERTEXAI"],
-    "openai": ["OPENAI_API_KEY"],
-    "anthropic": ["ANTHROPIC_API_KEY"],
-    "nebius": ["NEBIUS_API_KEY"],
-    "openrouter": ["OPENROUTER_API_KEY"],
-}
-
-
-def _transport_has_credentials(name: str) -> bool:
-    env_vars = _TRANSPORT_ENV_VARS.get(name, [])
-    return any(os.environ.get(v, "") for v in env_vars)
-
-
 def _select_transport(name: str | None, credential_override: bool = False) -> tuple[Callable[..., Any], str]:
+    """Pick an installed transport by name, or the first auto-selectable one with credentials."""
     discovery = _discover_transports()
     available = discovery.available
     if name:
@@ -345,35 +333,33 @@ def _select_transport(name: str | None, credential_override: bool = False) -> tu
                 file=sys.stderr,
             )
             sys.exit(1)
+        entry = available[name]
         # Auto-detection picks a transport because its key is set; naming one
         # skipped the question entirely, and an unset key surfaced as a stack
         # trace from the first API call instead of the answer "set this".
-        env_vars = _TRANSPORT_ENV_VARS.get(name, [])
-        if env_vars and not credential_override and not _transport_has_credentials(name):
-            print(f"No API key for {name}. Set {' or '.join(env_vars)}.", file=sys.stderr)
+        if entry.env_vars and not credential_override and not entry.has_credentials():
+            print(f"No API key for {name}. Set {' or '.join(entry.env_vars)}.", file=sys.stderr)
             sys.exit(1)
-        return available[name], ""
+        return entry.cls, ""
 
-    for transport_name, cls in available.items():
-        if _transport_has_credentials(transport_name):
-            return cls, ""
+    for entry in available.values():
+        if entry.auto_select and entry.has_credentials():
+            return entry.cls, ""
 
-    for transport_name, error in discovery.failures.items():
-        if _transport_has_credentials(transport_name):
-            print(_transport_load_error(transport_name, error), file=sys.stderr)
-            sys.exit(1)
-
-    if not available and discovery.failures:
-        print("No transports could be loaded:", file=sys.stderr)
+    if discovery.failures:
+        # A broken plugin may be the one whose key is set; its metadata never loaded, so name every failure.
+        print("Transports that could not be loaded:", file=sys.stderr)
         for transport_name, error in sorted(discovery.failures.items()):
             print(f"  {_transport_load_error(transport_name, error)}", file=sys.stderr)
+    if not available:
         sys.exit(1)
-
     print("No API key found. Set one of:", file=sys.stderr)
-    for transport_name in available:
-        env_vars = _TRANSPORT_ENV_VARS.get(transport_name, [])
-        if env_vars:
-            print(f"  {', '.join(env_vars)}  ({transport_name})", file=sys.stderr)
+    for entry in available.values():
+        if entry.env_vars and entry.auto_select:
+            print(f"  {', '.join(entry.env_vars)}  ({entry.name})", file=sys.stderr)
+    accounts = [entry.name for entry in available.values() if entry.auth is not None]
+    if accounts:
+        print(f"Or sign in to an account with --transport {' or '.join(accounts)}.", file=sys.stderr)
     sys.exit(1)
 
 
@@ -3862,6 +3848,10 @@ def _build_argument_parser() -> Any:
         default=None,
         help="Enabled tools: 'all', 'none', or a comma-separated list (default: all)",
     )
+    parser.add_argument("--account", default=None, help="Account ID for an account transport (chatgpt, antigravity)")
+    parser.add_argument(
+        "--credentials", type=Path, default=None, help="Override an account transport's credential file"
+    )
     parser.add_argument(
         "--mcp-config",
         type=Path,
@@ -3926,6 +3916,36 @@ def _build_argument_parser() -> Any:
         help="Explain configuration and check MCP servers without selecting a transport, then exit",
     )
     return parser
+
+
+def _unsupported_command(message: str) -> Command:
+    def report(_argument: str | None = None) -> None:
+        _command_print(message)
+
+    return Command(report, report)
+
+
+async def _open_account_transport(
+    entry: TransportEntry,
+    session: aiohttp.ClientSession,
+    stack: AsyncExitStack,
+    account: str | None,
+    credentials: Path | None,
+) -> AccountTransport:
+    """Offer first-run sign-in, then open the saved account; the stack closes it on exit."""
+    auth = entry.auth
+    assert auth is not None
+    try:
+        await auth.prompt_login_if_needed(credentials, account)
+        inner = await stack.enter_async_context(entry.open(session=session, account=account, credentials=credentials))
+    # Plugin sign-in and catalog errors are arbitrary; the plugin formats its own recovery text.
+    except Exception as error:
+        print(f"Cannot open {entry.display_name}: {entry.format_error(error)}", file=sys.stderr)
+        sys.exit(1)
+    if inner.model is None:
+        print(f"{entry.display_name} account has no available models.", file=sys.stderr)
+        sys.exit(1)
+    return AccountTransport(entry, inner)
 
 
 def _mcp_available() -> bool:
@@ -4096,6 +4116,8 @@ async def main() -> None:
     )
     if (args.transport_base_url is not None or args.transport_api_key_env is not None) and args.transport is None:
         parser.error("transport connection settings require an explicit transport name")
+    if (args.account is not None or args.credentials is not None) and args.transport is None:
+        parser.error("--account and --credentials require an explicit --transport")
     recovery: RecoveryMaterialization | None = None
     if args.resume is not None:
         if args.prompt is not None:
@@ -4159,27 +4181,47 @@ async def main() -> None:
         )
         # AGENTS.md files reach the model through the workspace binding below, scoped and refreshed per turn.
         agents_text = f"Agent profile instructions:\n{profile_instructions}" if profile_instructions else ""
-        transport_kwargs: dict[str, object] = {"session": session}
-        if args.transport_base_url is not None:
-            transport_kwargs["base_url"] = args.transport_base_url
-        if api_key is not None:
-            transport_kwargs["api_key"] = api_key
-        try:
-            transport_signature = inspect.signature(transport_cls)
-        except (TypeError, ValueError):
-            transport_signature = None
-        if transport_signature is not None:
-            try:
-                transport_signature.bind(**transport_kwargs)
-            except TypeError:
+        account_entry = (
+            TransportEntry.from_target(args.transport, transport_cls)
+            if args.transport is not None and getattr(transport_cls, "auth", None) is not None
+            else None
+        )
+        transport: Any
+        if account_entry is not None:
+            if args.transport_base_url is not None or api_key is not None:
                 parser.error(f"transport {args.transport!r} does not accept the configured connection settings")
-        transport = transport_cls(**transport_kwargs)
-        try:
-            await transport.fetch_models()
-        except StreamError as exc:
-            print(f"Cannot reach {transport.name}: {exc}", file=sys.stderr)
-            sys.exit(1)
-        _adopt_catalogue_metadata(transport)
+            for option, value in (
+                ("temperature", args.temperature),
+                ("max_tokens", args.max_tokens),
+                ("debug", args.debug),
+            ):
+                if value is not None and value is not False and not getattr(account_entry, f"supports_{option}"):
+                    parser.error(f"transport {args.transport!r} does not support --{option.replace('_', '-')}")
+            transport = await _open_account_transport(account_entry, session, stack, args.account, args.credentials)
+        else:
+            if args.account is not None or args.credentials is not None:
+                parser.error(f"transport {args.transport!r} does not support account settings")
+            transport_kwargs: dict[str, object] = {"session": session}
+            if args.transport_base_url is not None:
+                transport_kwargs["base_url"] = args.transport_base_url
+            if api_key is not None:
+                transport_kwargs["api_key"] = api_key
+            try:
+                transport_signature = inspect.signature(transport_cls)
+            except (TypeError, ValueError):
+                transport_signature = None
+            if transport_signature is not None:
+                try:
+                    transport_signature.bind(**transport_kwargs)
+                except TypeError:
+                    parser.error(f"transport {args.transport!r} does not accept the configured connection settings")
+            transport = transport_cls(**transport_kwargs)
+            try:
+                await transport.fetch_models()
+            except StreamError as exc:
+                print(f"Cannot reach {transport.name}: {exc}", file=sys.stderr)
+                sys.exit(1)
+            _adopt_catalogue_metadata(transport)
 
         if args.model:
             # The same resolution as the /model command: exact id, routing
@@ -4199,6 +4241,15 @@ async def main() -> None:
             "/max-tokens": Command(lambda: _show_max_tokens(transport), lambda a: _apply_max_tokens(transport, a)),
             "/debug": Command(lambda: _show_debug(transport), lambda a: _apply_debug(transport, a)),
         }
+        if account_entry is not None:
+            for command_name, setting in (
+                ("/temperature", "temperature"),
+                ("/max-tokens", "max_tokens"),
+                ("/debug", "debug"),
+            ):
+                if not getattr(account_entry, f"supports_{setting}"):
+                    unsupported = f"Transport {account_entry.name!r} does not support {setting.replace('_', ' ')}."
+                    commands[command_name] = _unsupported_command(unsupported)
         with _command_theme(theme):
             _apply_cli_args(args, commands)
 
@@ -4292,6 +4343,26 @@ async def main() -> None:
             await _publish_main_event(ConfigurationChanged(name=config_name, value=config_value, source="startup"))
         if mcp_servers is not None and mcp_servers.configured:
             await _publish_main_event(ConfigurationChanged(name="mcp", value=mcp_servers.state(), source="startup"))
+        account_commands: AccountCommands | None = None
+        if account_entry is not None:
+            assert isinstance(transport, AccountTransport)
+
+            async def _open_account(account_id: str) -> Any:
+                return await stack.enter_async_context(
+                    account_entry.open(session=session, account=account_id, credentials=args.credentials)
+                )
+
+            async def _after_account_switch() -> None:
+                # The new account's catalogue decides the model; this also rebuilds the prompt and effort.
+                commands["/model"].apply(transport.model.id)
+                await ctx.clear()
+
+            account_commands = AccountCommands(
+                transport, args.credentials, _open_account, _after_account_switch, ctx.clear, _command_print
+            )
+            await _publish_main_event(
+                ConfigurationChanged(name="account", value=account_commands.account_id, source="startup")
+            )
 
         if recovery is not None and recovery.messages:
             recovery_identity = new_turn_identity(
@@ -4971,6 +5042,7 @@ async def main() -> None:
                 "/agent-stop",
                 "/mcp",
                 "/skills",
+                *(["/account", "/login", "/logout"] if account_commands is not None else []),
             ]
             commands_list = ", ".join(["/help", *commands, *agent_commands, "/quit"])
             label = getattr(transport, "name", "unknown")
@@ -4993,6 +5065,20 @@ async def main() -> None:
                 lowered = user_input.lower()
                 if lowered in {"/quit", "/exit", "/q"}:
                     return True, True
+                if account_commands is not None and account_commands.handles(lowered):
+                    account = await account_commands.run(user_input)
+                    if account is not None:
+                        await _publish_main_event(
+                            ConfigurationChanged(name="account", value=account or None, source="interactive")
+                        )
+                        for config_name, config_value in (
+                            ("model", transport.model.id),
+                            ("effort", effort.state.to_dict()),
+                        ):
+                            await _publish_main_event(
+                                ConfigurationChanged(name=config_name, value=config_value, source="interactive")
+                            )
+                    return True, False
                 if lowered == "/mcp" or lowered.startswith("/mcp "):
                     await _mcp_command(user_input[len("/mcp") :].strip())
                     return True, False
@@ -5109,6 +5195,8 @@ async def main() -> None:
                     return True
                 if user_input.lower() in {"/mcp", "/skills"}:
                     return True
+                if account_commands is not None and user_input.lower() in {"/account", "/login"}:
+                    return True
                 return command in commands and command == user_input.lower()
 
             def _is_known_command(user_input: str) -> bool:
@@ -5125,6 +5213,7 @@ async def main() -> None:
                     "/agent-stop",
                     "/mcp",
                     "/skills",
+                    *(("/account", "/login", "/logout") if account_commands is not None else ()),
                     *commands,
                 }
 
