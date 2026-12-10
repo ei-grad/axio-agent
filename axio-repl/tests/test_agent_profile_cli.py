@@ -143,12 +143,12 @@ tools: [read_file, shell]
     options = selected["options"]
     assert getattr(options, "network") == "agent-egress"
     assert getattr(options, "pypi_index") == "http://devpi:3141/root/pypi/+simple/"
-    assert observed["tools"] == ["read_file", "shell"]
+    assert observed["tools"] == ["read_file", "shell", "load_instruction"]
     system = str(observed["system"])
     assert "Use the configured agent profile." in system
     assert "Use the project rules." in system
     assert system.count("Agent profile instructions:") == 1
-    assert system.count("AGENTS.md instructions:") == 1
+    assert system.count("Use the project rules.") == 1
 
 
 async def test_list_agents_does_not_initialize_transport(

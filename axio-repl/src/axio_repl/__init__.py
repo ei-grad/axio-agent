@@ -130,10 +130,15 @@ from axio_tools_agents.runtime import (
     observe_agent_turn,
     observe_agent_turn_messages,
 )
+from axio_tools_local.instructions import DEFAULT_MAX_BYTES as DEFAULT_INSTRUCTION_BYTES
+from axio_tools_local.instructions import Instructions, load_instructions
 from axio_tools_local.list_files import list_files
 from axio_tools_local.patch_file import patch_file
+from axio_tools_local.paths import LocalPaths
+from axio_tools_local.provider import LocalOptions
 from axio_tools_local.read_file import read_file
 from axio_tools_local.shell import shell
+from axio_tools_local.skills import LocalSkills
 from axio_tools_local.write_file import write_file
 
 from axio_repl import _agent_config, _history, _journal, _panel, _sandbox, _search, _version
@@ -150,6 +155,7 @@ from axio_repl._deferred_tools import DeferredToolNotification, DeferredToolRegi
 from axio_repl._identity import append_runtime_identity_metadata, resolve_effective_username
 from axio_repl._input import InputSubmitted, SubmissionDisposition
 from axio_repl._input import InterruptRequested as PromptInterruptRequested
+from axio_repl._local import WorkspaceInstructions
 from axio_repl._multiplexer import (
     ActionMultiplexer,
     DisplayMode,
@@ -181,7 +187,7 @@ from axio_repl._tool_calls import (
 )
 from axio_repl._tool_result_display import is_write_file_result, parse_patch_result
 from axio_repl.paths import ConfigPaths
-from axio_repl.presentation import explain_config
+from axio_repl.presentation import describe_local_skills, describe_mcp_skills, explain_config
 
 if TYPE_CHECKING:
     from axio_repl import _mcp
@@ -398,16 +404,6 @@ def _select_configured_tools(
 
 
 # ── AGENTS.md & system prompt ────────────────────────────────────────
-
-
-def load_agents_instructions(root: Path) -> str:
-    agents_file = root / "AGENTS.md"
-    if not agents_file.exists():
-        return ""
-    try:
-        return agents_file.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return ""
 
 
 def build_system_prompt(
@@ -3877,7 +3873,50 @@ def _build_argument_parser() -> Any:
     parser.add_argument(
         "--isolated",
         action="store_true",
-        help="Skip automatic configuration: global and project MCP files",
+        help="Skip automatic configuration: AGENTS.md discovery, default skill directories, and MCP files",
+    )
+    parser.add_argument(
+        "--project-root", type=Path, default=None, help="Project root containing the working directory"
+    )
+    parser.add_argument(
+        "--workspace-root",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Additional independent workspace root; repeatable",
+    )
+    parser.add_argument(
+        "--instructions-file",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Explicit session instructions, applied after AGENTS.md files; repeatable",
+    )
+    parser.add_argument(
+        "--instructions-max-bytes",
+        type=int,
+        default=DEFAULT_INSTRUCTION_BYTES,
+        help=f"Total instruction byte limit (default: {DEFAULT_INSTRUCTION_BYTES})",
+    )
+    parser.add_argument(
+        "--instructions-explain",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Show the instruction files that apply to PATH without starting a model, then exit",
+    )
+    parser.add_argument(
+        "--skills-dir",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Additional local skills directory; repeatable",
+    )
+    parser.add_argument(
+        "--skills-list", action="store_true", help="List local skills without starting a model or MCP, then exit"
     )
     parser.add_argument(
         "--config-explain",
@@ -3906,16 +3945,25 @@ def _mcp_import(arguments: list[str]) -> None:
         raise SystemExit(1) from None
 
 
-async def _explain_configuration(workspace: ConfigPaths, files: list[Path], *, isolated: bool) -> None:
+async def _explain_configuration(
+    workspace: ConfigPaths,
+    files: list[Path],
+    *,
+    isolated: bool,
+    instructions: Instructions | None = None,
+    local_paths: LocalPaths | None = None,
+) -> None:
     """Describe configuration sources without selecting a transport or opening a session journal."""
     if not _mcp_available():
-        print(explain_config(workspace, (), None))
+        print(explain_config(workspace, (), instructions, local_paths))
         print(MCP_UNAVAILABLE)
         return
     from . import _mcp
 
     try:
-        print(await _mcp.explain(workspace, files, isolated=isolated))
+        print(
+            await _mcp.explain(workspace, files, isolated=isolated, instructions=instructions, local_paths=local_paths)
+        )
     except ValueError as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(1) from None
@@ -3964,6 +4012,23 @@ async def _run_mcp_command(
     return state
 
 
+async def _run_skills_command(
+    local: WorkspaceInstructions, servers: _mcp.MCPServers | None, arg: str
+) -> list[str] | None:
+    """List local and MCP skills in the command panel; return the local skill names after a reload."""
+    names = None
+    if arg == "reload":
+        await local.reload()
+        names = sorted(skill.name for skill in local.skills.catalog.skills.values())
+    elif arg:
+        _command_print("Usage: /skills [reload]")
+        return None
+    _command_print(describe_local_skills(local.skills))
+    if servers is not None:
+        _command_print(describe_mcp_skills(servers.provider.runtime))
+    return names
+
+
 async def main() -> None:
     if sys.argv[1:3] == ["mcp", "import"]:
         _mcp_import(sys.argv[3:])
@@ -3983,13 +4048,32 @@ async def main() -> None:
         print("\n".join(agent_names))
         return
     try:
-        workspace = ConfigPaths.discover(root)
+        workspace = ConfigPaths.discover(root, args.project_root, args.workspace_root)
+        local_paths = LocalPaths.discover(workspace.cwd, workspace.project_root, workspace.roots[1:])
+        # Validated before any transport: an unreadable or oversized file is a usage error.
+        instructions = load_instructions(
+            local_paths,
+            args.instructions_explain,
+            isolated=args.isolated,
+            files=args.instructions_file,
+            max_bytes=args.instructions_max_bytes,
+        )
     except ValueError as error:
         parser.error(str(error))
+    if args.instructions_explain is not None:
+        print(instructions.explain(local_paths, args.instructions_explain))
+        return
+    if args.skills_list:
+        local_skills = LocalSkills(workspace.cwd, directories=args.skills_dir, isolated=args.isolated)
+        await local_skills.reload()
+        print(describe_local_skills(local_skills))
+        return
     if args.mcp_config and not _mcp_available():
         parser.error(MCP_UNAVAILABLE)
     if args.config_explain:
-        await _explain_configuration(workspace, args.mcp_config, isolated=args.isolated)
+        await _explain_configuration(
+            workspace, args.mcp_config, isolated=args.isolated, instructions=instructions, local_paths=local_paths
+        )
         return
     mcp_servers = _load_mcp_servers(workspace, args.mcp_config, isolated=args.isolated) if _mcp_available() else None
     try:
@@ -4073,15 +4157,8 @@ async def main() -> None:
             if api_key is not None
             else _select_transport(args.transport)
         )
-        project_instructions = load_agents_instructions(root)
-        agents_text = "\n\n".join(
-            part
-            for part in (
-                f"Agent profile instructions:\n{profile_instructions}" if profile_instructions else "",
-                f"AGENTS.md instructions:\n{project_instructions}" if project_instructions else "",
-            )
-            if part
-        )
+        # AGENTS.md files reach the model through the workspace binding below, scoped and refreshed per turn.
+        agents_text = f"Agent profile instructions:\n{profile_instructions}" if profile_instructions else ""
         transport_kwargs: dict[str, object] = {"session": session}
         if args.transport_base_url is not None:
             transport_kwargs["base_url"] = args.transport_base_url
@@ -4143,6 +4220,19 @@ async def main() -> None:
             await mcp_servers.start(tool.name for tool in tools)
             if args.prompt is not None and mcp_servers.configured:
                 print(mcp_servers.summary(), file=sys.stderr)
+        workspace_instructions = WorkspaceInstructions()
+        await workspace_instructions.init(
+            config={
+                "local": LocalOptions(
+                    workspace.cwd,
+                    workspace.roots,
+                    args.isolated,
+                    tuple(args.instructions_file),
+                    tuple(args.skills_dir),
+                    args.instructions_max_bytes,
+                )
+            }
+        )
         system = _build_runtime_system_prompt(
             tool_root,
             transport.model,
@@ -4164,6 +4254,7 @@ async def main() -> None:
             tool_result_limit=ToolResultLimit(spill_dir=tool_root),
             providers=[mcp_servers.provider] if mcp_servers is not None else [],
         )
+        workspace_instructions.bind(agent)
         ctx = ObservedContextStore(MemoryContextStore(), event_hub)
         set_session_event_hub(event_hub)
         parent_peer_id: str | None = None
@@ -4249,7 +4340,7 @@ async def main() -> None:
                 sandbox_note=sandbox_note,
                 model_context=model_context,
             )
-            return agent.copy(
+            child = agent.copy(
                 transport=child_transport,
                 system=child_system,
                 tools=child_tools,
@@ -4257,7 +4348,9 @@ async def main() -> None:
                 last_iteration_message=LAST_ITERATION_HINT,
                 deferred_tool_sink=None if foreground else deferred_tools,
                 before_next_provider_request=None if foreground else agent.before_next_provider_request,
-            ), child_ctx
+            )
+            workspace_instructions.bind(child)
+            return child, child_ctx
 
         async def _make_spawn_agent(inherit_context: bool) -> tuple[Agent, ContextStore]:
             return await _make_child_agent(inherit_context, foreground=False)
@@ -4870,7 +4963,15 @@ async def main() -> None:
                 terminal.wait_failed(),
                 name="axio-repl-terminal-failure",
             )
-            agent_commands = ["/agents", "/agent-actions", "/agent-focus", "/agent-interrupt", "/agent-stop", "/mcp"]
+            agent_commands = [
+                "/agents",
+                "/agent-actions",
+                "/agent-focus",
+                "/agent-interrupt",
+                "/agent-stop",
+                "/mcp",
+                "/skills",
+            ]
             commands_list = ", ".join(["/help", *commands, *agent_commands, "/quit"])
             label = getattr(transport, "name", "unknown")
             startup_panel = [
@@ -4894,6 +4995,15 @@ async def main() -> None:
                     return True, True
                 if lowered == "/mcp" or lowered.startswith("/mcp "):
                     await _mcp_command(user_input[len("/mcp") :].strip())
+                    return True, False
+                if lowered == "/skills" or lowered.startswith("/skills "):
+                    skills = await _run_skills_command(
+                        workspace_instructions, mcp_servers, user_input[len("/skills") :].strip()
+                    )
+                    if skills is not None:
+                        await _publish_main_event(
+                            ConfigurationChanged(name="skills", value=skills, source="interactive")
+                        )
                     return True, False
                 if lowered == "/help":
                     tool_list = ", ".join(t.name for t in agent.get_tools())
@@ -4997,7 +5107,7 @@ async def main() -> None:
                 command = user_input.lower().split(maxsplit=1)[0]
                 if command in {"/help", "/agents", "/agent-actions"}:
                     return True
-                if user_input.lower() == "/mcp":
+                if user_input.lower() in {"/mcp", "/skills"}:
                     return True
                 return command in commands and command == user_input.lower()
 
@@ -5014,6 +5124,7 @@ async def main() -> None:
                     "/agent-interrupt",
                     "/agent-stop",
                     "/mcp",
+                    "/skills",
                     *commands,
                 }
 

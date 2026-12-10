@@ -7,13 +7,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from axio_tools_mcp import provider as mcp_provider
 
 from .configuration import MCPConfiguration, connection_configs, load_mcp_config
 from .paths import ConfigurationPaths
 from .presentation import describe_mcp, explain_config
+
+if TYPE_CHECKING:
+    from axio_tools_local.instructions import Instructions
+    from axio_tools_local.paths import LocalPaths
 
 #: Agent tool names that MCP servers must not shadow in an explain-only check.
 EXPLAIN_RESERVED = frozenset({"load_instruction", "read_local_skill"})
@@ -69,11 +73,18 @@ class MCPServers:
         await self.provider.close()
 
 
-async def explain(workspace: ConfigurationPaths, files: Iterable[Path], *, isolated: bool) -> str:
+async def explain(
+    workspace: ConfigurationPaths,
+    files: Iterable[Path],
+    *,
+    isolated: bool,
+    instructions: Instructions | None = None,
+    local_paths: LocalPaths | None = None,
+) -> str:
     """Describe configuration and check every enabled server, without a model or a transport."""
     servers = MCPServers(workspace, files, isolated=isolated)
     servers.load()
-    lines = [explain_config(workspace, servers.projects, None)]
+    lines = [explain_config(workspace, servers.projects, instructions, local_paths)]
     try:
         await servers.start(EXPLAIN_RESERVED)
         lines.extend(["", "MCP connection check:", servers.describe()])

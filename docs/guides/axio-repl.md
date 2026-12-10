@@ -374,7 +374,14 @@ axio-repl --transport openai "write tests for src/auth.py"
 | `--sandbox-ca-cert` | none | Full CA bundle (system roots plus interception CA) mounted read-only for common clients |
 | `--tools` | all | `all`, `none`, or a comma-separated tool whitelist |
 | `--mcp-config PATH` | none | Additional MCP configuration file, applied last; repeatable |
-| `--isolated` | off | Skip the global and project MCP configuration files |
+| `--isolated` | off | Skip automatic `AGENTS.md`, skill directories and MCP files |
+| `--project-root PATH` | Git root | Project root containing the working directory |
+| `--workspace-root PATH` | none | Additional independent workspace root; repeatable |
+| `--instructions-file PATH` | none | Explicit session instructions; repeatable |
+| `--instructions-max-bytes N` | 131072 | Total instruction size limit |
+| `--instructions-explain PATH` | none | Show the instruction chain for `PATH` and exit |
+| `--skills-dir PATH` | none | Additional local skills directory; repeatable |
+| `--skills-list` | off | List local skills and exit |
 | `--why`, `--config-explain` | off | Explain configuration and check MCP servers without a transport, then exit |
 
 Interactive TTY sessions use Powerline presentation by default. It uses filled colour segments with `U+E0B0` (``)
@@ -546,6 +553,8 @@ not converted into pending user messages.
 | `/agent-stop [id]` | Stop a background agent; defaults to the focused agent |
 | `/mcp` | Show MCP server states and tool counts |
 | `/mcp reload` | Reread MCP configuration and reconnect the servers |
+| `/skills` | List local and MCP skills |
+| `/skills reload` | Rescan local skill directories |
 | `/help` | List all tools and commands |
 | `/quit`, `/exit`, `/q` | Exit the REPL |
 
@@ -777,8 +786,11 @@ policy proxy, registry caches, and read-only dataset snapshots is described in
 
 ## AGENTS.md
 
-Place an `AGENTS.md` file in the working directory to inject workspace-specific
-instructions into the system prompt:
+The REPL finds the project root from `--project-root`, the nearest ancestor with
+a `.git` file or directory (Git worktrees included), or the working directory.
+Automatic discovery stops before the home directory and the filesystem root.
+The instruction chain starts at `${XDG_CONFIG_HOME:-$HOME/.config}/axio/AGENTS.md`,
+then `<root>/AGENTS.md` and each `AGENTS.md` down to the working directory:
 
 ```markdown
 # My project
@@ -788,8 +800,60 @@ instructions into the system prompt:
 - Use the `dev` branch for all changes
 ```
 
-The file is loaded at startup and on every `/model` switch. It is optional -
-if absent, the default system prompt is used unchanged.
+Each block carries its source path and scope; deeper scopes override conflicting
+broader rules. An agent profile's instructions stay in the system prompt ahead
+of these blocks. Child agents receive the same chain.
+
+```bash
+# Explain another file's chain without a model, API key, or network connection.
+axio-repl --instructions-explain services/api/main.py
+
+# Add an independent workspace. This does not load its instructions at startup.
+axio-repl --workspace-root /work/other-repo
+
+# Load only explicitly selected session instructions.
+axio-repl --isolated --instructions-file ./session-rules.md
+```
+
+`--project-root` must contain the working directory, and additional roots must
+not overlap. Explicit instruction files can have any name, apply to the whole
+session and keep their command-line order. Instructions have a total limit of
+131072 UTF-8 bytes (`--instructions-max-bytes N`). An unreadable file, invalid
+UTF-8, a missing explicit file or an overflow stops startup with exit status 2
+before any transport is selected; nothing is silently truncated.
+
+Known instruction files are reread before each model request. With host tools,
+the REPL also checks the paths that `read_file`, `write_file`, `patch_file`,
+`list_files`, `search_files` and `shell` declare before running a
+tool batch: when a batch reaches a directory whose `AGENTS.md` the model has not
+seen, the whole batch is deferred and the model gets the new instructions first.
+Docker sandbox tools declare no paths, so in a sandbox only the startup chain and
+refreshes of known files apply. This mechanism is guidance for the model and does
+not restrict file access.
+
+## Local skills
+
+The REPL reads the [Agent Skills format](https://agentskills.io/specification):
+a `SKILL.md` with YAML `name` and `description` fields, plus optional supporting
+files. It searches `${XDG_CONFIG_HOME:-$HOME/.config}/axio/skills`,
+`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`
+and `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills`. `--skills-dir PATH`
+adds directories (repeatable, relative to the working directory); `--isolated`
+keeps only the explicit ones.
+
+```bash
+axio-repl --skills-list
+axio-repl --isolated --skills-dir ./team-skills --skills-list
+```
+
+The model receives only the catalog, in the `load_instruction` list. Loading a
+skill gives it the instructions and the `read_local_skill` tool for supporting
+UTF-8 files; it does not add file or shell tools beyond those already enabled.
+`read_local_skill` reads from the host even under `--sandbox docker`.
+`--skills-list` runs without a model or MCP connection. `/skills` lists local and
+MCP skills; `/skills reload` rescans the local directories and `/mcp reload`
+refreshes MCP skills. Search is limited to depth six and 2000 visited
+directories in total, starting with the automatic locations.
 
 ## Capability-aware system prompt
 

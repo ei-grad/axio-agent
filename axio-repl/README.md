@@ -47,8 +47,9 @@ The system prompt encodes hard-won lessons from watching models cut corners:
 - **Image & video generation** — when the Google transport is installed,
   `generate_image` and `generate_video` tools are available for Gemini Nano
   Banana / Veo models.
-- **AGENTS.md** — workspace-level instructions loaded into the system prompt from
-  an `AGENTS.md` file in the working directory.
+- **AGENTS.md and skills** — global, project and nested `AGENTS.md` files reach the
+  model with their scope, refreshed when tools reach a new directory; local skills
+  from the usual skill directories and `--skills-dir` are offered as a catalog.
 - **Multiline paste** — bracketed multi-line paste remains one editor value and
   becomes one message when Enter is pressed.
 - **Graceful interruption** — Escape cancels the captured agent turn without
@@ -368,6 +369,7 @@ turn boundary; it never becomes a pending conversation message.
 | `/debug [on\|off]`   | Show or toggle transport debug logging          |
 | `/mcp`               | Show MCP server states and tool counts          |
 | `/mcp reload`        | Reread MCP configuration and reconnect servers  |
+| `/skills [reload]`   | List local and MCP skills; rescan local ones    |
 | `/quit` `/exit` `/q` | Exit the REPL                                   |
 
 ## Foreground and background agents
