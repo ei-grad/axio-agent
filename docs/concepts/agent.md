@@ -16,6 +16,7 @@ from typing import Any
 from axio import CompletionTransport, ProviderOutputPolicy, Tool, ToolSelector
 from axio.agent import DeferredToolSink
 from axio.messages import Message
+from axio.tool_result_limit import ToolResultLimit
 
 
 @dataclass(slots=True)
@@ -29,6 +30,7 @@ class Agent:
     deferred_tool_sink: DeferredToolSink | None = field(default=None)
     provider_output_policy: ProviderOutputPolicy = field(default_factory=ProviderOutputPolicy)
     max_output_continuations: int = field(default=3)
+    tool_result_limit: ToolResultLimit | None = field(default=None)
 ```
 
 `system`
@@ -89,6 +91,14 @@ class Agent:
 : How many turns in a row cut off at the output limit (`max_tokens`) are
   continued before the run ends on that reason. Defaults to 3; `0` ends the run
   at the first cut. See {ref}`the stop reason table <agent-stop-reasons>`.
+
+`tool_result_limit`
+: An optional `axio.tool_result_limit.ToolResultLimit` that bounds the text of
+  every tool result before it is stored or reported. A result longer than
+  `max_chars` (default 32 768) keeps its first and last parts around a notice.
+  With `spill_dir` set, the whole text is first saved to a file there and the
+  notice names it, so the model can read the rest in parts. `None`, the
+  default, passes results on as the tools returned them.
 
 ## How the loop works
 

@@ -21,6 +21,24 @@ from pathlib import Path
 
 SKIP_DIRS = {".git", ".venv", "__pycache__", "node_modules"}
 
+#: A matching line longer than this is shown as a window around its match. Minified code and
+#: one-line DDL otherwise put tens of kilobytes into the result per hit.
+MAX_LINE_CHARS = 400
+_CONTEXT_BEFORE = 120
+
+
+def clip_line(line: str, start: int, end: int) -> str:
+    if len(line) <= MAX_LINE_CHARS:
+        return line
+    begin = max(0, min(start - _CONTEXT_BEFORE, len(line) - MAX_LINE_CHARS))
+    stop = min(len(line), begin + max(MAX_LINE_CHARS, end - start + _CONTEXT_BEFORE))
+    head = "…" if begin else ""
+    tail = "…" if stop < len(line) else ""
+    return (
+        f"{head}{line[begin:stop]}{tail} [line is {len(line)} chars, showing {begin + 1}-{stop};"
+        " read_file with start_line/end_line and max_chars reads it whole]"
+    )
+
 
 def iter_files(base: Path, skip: set[str]) -> Iterator[Path]:
     for current_dir, dirs, files in os.walk(base):
@@ -50,9 +68,14 @@ def search(query: str, path: str = ".", regex: bool = False, max_results: int = 
         except OSError:
             continue
         for idx, line in enumerate(text.splitlines(), start=1):
-            found = pattern.search(line) if pattern else (query in line)
-            if found:
-                matches.append(f"{file_path}:{idx}: {line}")
+            if pattern:
+                found = pattern.search(line)
+                span = found.span() if found else None
+            else:
+                at = line.find(query)
+                span = (at, at + len(query)) if at >= 0 else None
+            if span is not None:
+                matches.append(f"{file_path}:{idx}: {clip_line(line, *span)}")
                 if len(matches) >= max_results:
                     break
 

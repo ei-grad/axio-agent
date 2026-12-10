@@ -128,6 +128,7 @@ from axio.testing import StubTransport, make_text_response, make_tool_use_respon
 from axio.schema import build_tool_schema
 from axio.agent_loader import AgentSpec, load_agents
 from axio.compaction import AutoCompactStore, compact_context
+from axio.tool_result_limit import ToolResultLimit
 ```
 
 ### Types (`axio/types.py`)
@@ -386,7 +387,10 @@ class Agent:
     before_next_provider_request: Callable[[], Awaitable[None]] | None = None
     provider_output_policy: ProviderOutputPolicy = field(default_factory=ProviderOutputPolicy)
     max_output_continuations: int = 3
+    tool_result_limit: ToolResultLimit | None = None
 ```
+
+`tool_result_limit` bounds the text of every tool result (string results, text blocks beside media, streamed and interrupted output) before it is stored or reported. Past `max_chars` the result keeps its first and last parts around a notice; with `spill_dir` set the whole text is first saved there and the notice names the file. axio-repl sets it with the workspace as `spill_dir`, so a tool without a limit of its own cannot overflow the context in one step.
 
 Public API:
 

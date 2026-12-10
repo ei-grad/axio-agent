@@ -140,6 +140,13 @@ Core agent loop, protocols, messages, tools, events, and context interfaces.
 ```
 
 ```{eval-rst}
+.. automodule:: axio.tool_result_limit
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+```{eval-rst}
 .. automodule:: axio.compaction
    :members:
    :undoc-members:

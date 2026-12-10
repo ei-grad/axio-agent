@@ -639,6 +639,13 @@ resources are force-closed before one final bounded settlement attempt.
 | `interrupt_agent` | Interrupt a background agent's current turn |
 | `stop_agent` | Stop a background agent |
 
+Every tool result is bounded before the model reads it. A result longer than
+32 768 characters is cut to its first and last parts, and the whole text is
+saved to a `.axio-tool-output-<tool>-*.log` file in the project directory; the
+notice in the cut names the file, so the model can read the rest in parts.
+`search_files` also shows a matching line longer than 400 characters as a
+window around the match.
+
 ## Sandbox
 
 `--sandbox` decides where those tools act. The default is `auto`: a container is

@@ -2404,3 +2404,76 @@ async def test_resume_copies_context_and_restores_editor_before_input(
     recovered = materialize_recovery(resumed_paths[0])
     assert recovered.messages[0].content == [TextBlock(text="source history")]
     assert recovered.editor_text == "restored editor"
+
+
+async def test_one_shot_run_bounds_a_huge_tool_result_and_saves_it_in_the_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # A search over one-line DDL files returned 377K chars and the next request overflowed a
+    # 131K-token llama.cpp context. No tool's own limit may be the only thing standing in between.
+    import axio_repl
+
+    huge = "BEGIN " + "z" * 400_000 + " END"
+    calls: list[list[Message]] = []
+
+    async def dump() -> str:
+        return huge
+
+    class StubTransport:
+        name = "stub"
+
+        def __init__(self, **kwargs: object) -> None:
+            del kwargs
+            self.model = ModelSpec(id="stub/model", capabilities=frozenset({Capability.text, Capability.tool_use}))
+            self.models = ModelRegistry([self.model])
+            self.temperature: float | None = None
+            self.max_output_tokens: int | None = None
+            self.debug = False
+
+        async def fetch_models(self) -> None:
+            pass
+
+        async def stream(
+            self, messages: list[Message], tools: list[Tool[Any]], system: str
+        ) -> AsyncIterator[StreamEvent]:
+            del tools, system
+            calls.append(list(messages))
+            if len(calls) == 1:
+                yield ToolUseStart(index=0, tool_use_id="dump-call", name="dump")
+                yield ToolInputDelta(index=0, tool_use_id="dump-call", partial_json="{}")
+                yield IterationEnd(iteration=1, stop_reason=StopReason.tool_use, usage=Usage(1, 1))
+                return
+            yield TextDelta(index=0, delta="done")
+            yield IterationEnd(iteration=2, stop_reason=StopReason.end_turn, usage=Usage(1, 1))
+
+    def select_transport(name: str | None, credential_override: bool = False) -> tuple[type[StubTransport], str]:
+        del name, credential_override
+        return StubTransport, ""
+
+    async def build_tools(*args: object, **kwargs: object) -> tuple[list[Tool[Any]], str, Path, str]:
+        del args, kwargs
+        return [Tool(name="dump", handler=dump)], "test", workspace, ""
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("AXIO_PEER_DIR", str(tmp_path / "peers"))
+    monkeypatch.setattr(axio_repl, "_select_transport", select_transport)
+    monkeypatch.setattr(axio_repl._sandbox, "build_tools", build_tools)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["axio-repl", "--config-dir", str(tmp_path / "config"), "--transport", "stub", "--no-session-log", "go"],
+    )
+
+    await main()
+
+    assert len(calls) == 2
+    (result,) = [b for m in calls[1] for b in m.content if isinstance(b, ToolResultBlock)]
+    content = str(result.content)
+    assert len(content) <= 32_768
+    assert content.startswith("BEGIN") and content.endswith("END")
+    (saved,) = workspace.glob(".axio-tool-output-dump-*.log")
+    assert str(saved) in content
+    assert saved.read_text(encoding="utf-8") == huge

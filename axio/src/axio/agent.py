@@ -54,6 +54,7 @@ from .provider_output import ProviderOutputGuard, ProviderOutputPolicy, snapshot
 from .selector import ToolSelector
 from .stream import AgentStream
 from .tool import BACKGROUND_PARAM, CURRENT_TOOL_CALL, Tool, ToolCallContext
+from .tool_result_limit import ToolResultLimit
 from .transport import CompletionTransport
 from .types import StopReason, Usage
 
@@ -385,6 +386,9 @@ class Agent:
     #: How many turns in a row cut off at the output limit (``max_tokens``) are continued before
     #: the run ends on that reason. 0 ends the run at the first cut.
     max_output_continuations: int = field(default=3)
+    #: Bounds the text of every tool result before the model reads it. None passes results on
+    #: as the tools returned them.
+    tool_result_limit: ToolResultLimit | None = field(default=None)
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider_output_policy, ProviderOutputPolicy):
@@ -447,8 +451,29 @@ class Agent:
             on_input_committed=on_input_committed,
         ).get_final_text()
 
+    async def _bounded(self, name: str, result: ToolResultBlock) -> ToolResultBlock:
+        """The result as the model may read it, under ``tool_result_limit``."""
+        limit = self.tool_result_limit
+        if limit is None:
+            return result
+        if isinstance(result.content, str):
+            if len(result.content) <= limit.max_chars:
+                return result
+            return replace(result, content=await asyncio.to_thread(limit.apply, name, result.content))
+        if all(not isinstance(b, TextBlock) or len(b.text) <= limit.max_chars for b in result.content):
+            return result
+        parts: list[TextBlock | ImageBlock | AudioBlock | VideoBlock] = []
+        for part in result.content:
+            if isinstance(part, TextBlock) and len(part.text) > limit.max_chars:
+                part = TextBlock(text=await asyncio.to_thread(limit.apply, name, part.text))
+            parts.append(part)
+        return replace(result, content=parts)
+
     async def _call_one(self, block: ToolUseBlock, iteration: int) -> ToolResultBlock:
         """Run one call and shape whatever it returned, or the exception it raised, as a result."""
+        return await self._bounded(block.name, await self._run_call(block, iteration))
+
+    async def _run_call(self, block: ToolUseBlock, iteration: int) -> ToolResultBlock:
         tool = self._find_tool(block.name)
         if tool is None:
             logger.warning("Unknown tool requested: %s", block.name)
@@ -523,8 +548,12 @@ class Agent:
                         )
                 except Exception as exc:
                     _log_tool_failure(block.name, exc)
-                    return ToolResultBlock(tool_use_id=block.id, content=str(exc), is_error=True)
-            return ToolResultBlock(tool_use_id=block.id, content=tool.format_stream_result(chunks))
+                    return await self._bounded(
+                        block.name, ToolResultBlock(tool_use_id=block.id, content=str(exc), is_error=True)
+                    )
+            return await self._bounded(
+                block.name, ToolResultBlock(tool_use_id=block.id, content=tool.format_stream_result(chunks))
+            )
 
         async def _run_one(block: ToolUseBlock) -> ToolResultBlock:
             tool = self._find_tool(block.name)
@@ -944,13 +973,16 @@ class Agent:
                     else:
                         message = cancellation_note
                     timing = dispatch.timings.get(block.id) if dispatch is not None else None
-                    interrupted = ToolResultBlock(
-                        tool_use_id=block.id,
-                        content=message,
-                        is_error=True,
-                        started_at=timing.started_at if timing is not None else None,
-                        finished_at=timing.finished_at if timing is not None else None,
-                        duration_seconds=timing.duration_seconds if timing is not None else None,
+                    interrupted = await self._bounded(
+                        block.name,
+                        ToolResultBlock(
+                            tool_use_id=block.id,
+                            content=message,
+                            is_error=True,
+                            started_at=timing.started_at if timing is not None else None,
+                            finished_at=timing.finished_at if timing is not None else None,
+                            duration_seconds=timing.duration_seconds if timing is not None else None,
+                        ),
                     )
                     interrupted_results.append(interrupted)
                     visible_results.append((block, interrupted))

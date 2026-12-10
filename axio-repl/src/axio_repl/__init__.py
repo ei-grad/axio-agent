@@ -65,6 +65,7 @@ from axio.messages import INPUT_PROVENANCE_SYSTEM_INSTRUCTION, InputProvenance, 
 from axio.models import Capability, ModelSpec
 from axio.tool import Tool
 from axio.tool_args import ToolArgStream
+from axio.tool_result_limit import ToolResultLimit
 from axio.types import INCOMPLETE
 from axio_tools_agents.monitoring import monitor
 from axio_tools_agents.peers import (
@@ -4037,6 +4038,9 @@ async def main() -> None:
             transport=transport,
             max_iterations=args.max_iterations,
             last_iteration_message=LAST_ITERATION_HINT,
+            # The workspace is mounted at the same path in a Docker sandbox, so the saved output is
+            # readable by the model's tools either way.
+            tool_result_limit=ToolResultLimit(spill_dir=tool_root),
         )
         ctx = ObservedContextStore(MemoryContextStore(), event_hub)
         set_session_event_hub(event_hub)

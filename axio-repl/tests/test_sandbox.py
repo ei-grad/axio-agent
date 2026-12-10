@@ -374,3 +374,28 @@ def test_search_module_is_self_contained() -> None:
     source = Path(_search.__file__).read_text(encoding="utf-8")
     imports = [ln for ln in source.splitlines() if ln.startswith(("import ", "from "))]
     assert imports and all("axio" not in ln for ln in imports)
+
+
+def test_search_shows_a_long_matching_line_around_the_match(tmp_path: Path) -> None:
+    # One-line DDL files: 41 hits of 24-42K chars each put 377K chars into one tool result and
+    # pushed the next request past a 131K-token context.
+    line = "CREATE TABLE t (" + "a String, " * 3_000 + "logged_time DateTime" + ", b String" * 3_000 + ")"
+    (tmp_path / "t.sql").write_text(line + "\nshort logged_time line\n", encoding="utf-8")
+
+    out = _search.search("logged_time", str(tmp_path))
+
+    first, second = out.splitlines()
+    assert first.startswith(f"{tmp_path / 't.sql'}:1: ")
+    assert "logged_time DateTime" in first
+    assert len(first) < 1_000
+    assert f"{len(line)} chars" in first, "the model must be told the line was cut and how long it is"
+    assert second == f"{tmp_path / 't.sql'}:2: short logged_time line"
+
+
+def test_search_clips_a_regex_match_the_same_way(tmp_path: Path) -> None:
+    line = "x" * 5_000 + "needle42" + "y" * 5_000
+    (tmp_path / "f.txt").write_text(line, encoding="utf-8")
+
+    out = _search.search(r"needle\d+", str(tmp_path), regex=True)
+
+    assert "needle42" in out and len(out) < 1_000
