@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import importlib.util
 import inspect
 import logging
 import os
@@ -28,7 +29,7 @@ from importlib.metadata import entry_points
 from io import StringIO
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from uuid import uuid4
 
 import aiohttp
@@ -179,6 +180,11 @@ from axio_repl._tool_calls import (
     tool_display_name,
 )
 from axio_repl._tool_result_display import is_write_file_result, parse_patch_result
+from axio_repl.paths import ConfigPaths
+from axio_repl.presentation import explain_config
+
+if TYPE_CHECKING:
+    from axio_repl import _mcp
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +210,7 @@ it gets silence where the report should be.
 AGENT_NAME = "axio-repl"
 MAX_PENDING_INPUTS = 32
 AGENT_VERSION = "0.2.3"
+MCP_UNAVAILABLE = "MCP is unavailable. Install axio-repl[mcp]."
 
 # ── ANSI helpers ─────────────────────────────────────────────────────
 
@@ -3859,10 +3866,108 @@ def _build_argument_parser() -> Any:
         default=None,
         help="Enabled tools: 'all', 'none', or a comma-separated list (default: all)",
     )
+    parser.add_argument(
+        "--mcp-config",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Additional MCP configuration file, applied after the automatic layers; repeatable",
+    )
+    parser.add_argument(
+        "--isolated",
+        action="store_true",
+        help="Skip automatic configuration: global and project MCP files",
+    )
+    parser.add_argument(
+        "--config-explain",
+        "--why",
+        dest="config_explain",
+        action="store_true",
+        help="Explain configuration and check MCP servers without selecting a transport, then exit",
+    )
     return parser
 
 
+def _mcp_available() -> bool:
+    return importlib.util.find_spec("axio_tools_mcp") is not None
+
+
+def _mcp_import(arguments: list[str]) -> None:
+    if not _mcp_available():
+        print(MCP_UNAVAILABLE, file=sys.stderr)
+        raise SystemExit(1)
+    from .mcp_import import import_main
+
+    try:
+        import_main(arguments)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+async def _explain_configuration(workspace: ConfigPaths, files: list[Path], *, isolated: bool) -> None:
+    """Describe configuration sources without selecting a transport or opening a session journal."""
+    if not _mcp_available():
+        print(explain_config(workspace, (), None))
+        print(MCP_UNAVAILABLE)
+        return
+    from . import _mcp
+
+    try:
+        print(await _mcp.explain(workspace, files, isolated=isolated))
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+def _load_mcp_servers(workspace: ConfigPaths, files: list[Path], *, isolated: bool) -> _mcp.MCPServers:
+    from . import _mcp
+
+    servers = _mcp.MCPServers(workspace, files, isolated=isolated)
+    try:
+        servers.load()
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1) from None
+
+    def status(message: str) -> None:
+        # Startup status goes to stderr, a reload's into the command panel that runs it.
+        if _COMMAND_OUTPUT.get() is not None:
+            _command_print(message)
+        else:
+            print(message, file=sys.stderr)
+
+    servers.set_status_callback(status)
+    return servers
+
+
+async def _run_mcp_command(
+    servers: _mcp.MCPServers | None, arg: str, reserved: list[str]
+) -> list[dict[str, Any]] | None:
+    """Show or reload MCP servers in the command panel; return the new state after a reload."""
+    if servers is None:
+        _command_print(MCP_UNAVAILABLE)
+        return None
+    state = None
+    if arg == "reload":
+        try:
+            await servers.reload(reserved)
+        except ValueError as error:
+            _command_print(f"MCP configuration unchanged: {error}")
+            return None
+        state = servers.state()
+    elif arg:
+        _command_print("Usage: /mcp [reload]")
+        return None
+    _command_print(servers.describe())
+    return state
+
+
 async def main() -> None:
+    if sys.argv[1:3] == ["mcp", "import"]:
+        _mcp_import(sys.argv[3:])
+        return
     parser = _build_argument_parser()
     argv = sys.argv[1:]
     args = parser.parse_args(argv)
@@ -3877,6 +3982,16 @@ async def main() -> None:
             parser.error(str(error))
         print("\n".join(agent_names))
         return
+    try:
+        workspace = ConfigPaths.discover(root)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.mcp_config and not _mcp_available():
+        parser.error(MCP_UNAVAILABLE)
+    if args.config_explain:
+        await _explain_configuration(workspace, args.mcp_config, isolated=args.isolated)
+        return
+    mcp_servers = _load_mcp_servers(workspace, args.mcp_config, isolated=args.isolated) if _mcp_available() else None
     try:
         agent_name = _agent_config.resolve_agent_name(args.agent)
         profile = _agent_config.load_agent_profile(config_dir, agent_name, cwd=root)
@@ -4022,6 +4137,12 @@ async def main() -> None:
             parser.error(str(error))
         if args.prompt is not None:
             print(f"Tools: {sandbox_desc}", file=sys.stderr)
+        if mcp_servers is not None:
+            stack.push_async_callback(mcp_servers.close)
+            # MCP servers run on the host even when the local tools run in a sandbox.
+            await mcp_servers.start(tool.name for tool in tools)
+            if args.prompt is not None and mcp_servers.configured:
+                print(mcp_servers.summary(), file=sys.stderr)
         system = _build_runtime_system_prompt(
             tool_root,
             transport.model,
@@ -4041,6 +4162,7 @@ async def main() -> None:
             # The workspace is mounted at the same path in a Docker sandbox, so the saved output is
             # readable by the model's tools either way.
             tool_result_limit=ToolResultLimit(spill_dir=tool_root),
+            providers=[mcp_servers.provider] if mcp_servers is not None else [],
         )
         ctx = ObservedContextStore(MemoryContextStore(), event_hub)
         set_session_event_hub(event_hub)
@@ -4077,6 +4199,8 @@ async def main() -> None:
             ("powerline", args.powerline),
         ):
             await _publish_main_event(ConfigurationChanged(name=config_name, value=config_value, source="startup"))
+        if mcp_servers is not None and mcp_servers.configured:
+            await _publish_main_event(ConfigurationChanged(name="mcp", value=mcp_servers.state(), source="startup"))
 
         if recovery is not None and recovery.messages:
             recovery_identity = new_turn_identity(
@@ -4290,6 +4414,8 @@ async def main() -> None:
         )
         deferred_tools.set_dispatch_deferred_handler(renderer.defer_tool_calls)
         startup_notices: list[str] = []
+        if mcp_servers is not None and mcp_servers.configured:
+            startup_notices.append(mcp_servers.describe())
 
         async def _render_envelope(envelope: AgentEventEnvelope) -> None:
             await render_runtime_event(renderer, envelope)
@@ -4744,7 +4870,7 @@ async def main() -> None:
                 terminal.wait_failed(),
                 name="axio-repl-terminal-failure",
             )
-            agent_commands = ["/agents", "/agent-actions", "/agent-focus", "/agent-interrupt", "/agent-stop"]
+            agent_commands = ["/agents", "/agent-actions", "/agent-focus", "/agent-interrupt", "/agent-stop", "/mcp"]
             commands_list = ", ".join(["/help", *commands, *agent_commands, "/quit"])
             label = getattr(transport, "name", "unknown")
             startup_panel = [
@@ -4766,8 +4892,11 @@ async def main() -> None:
                 lowered = user_input.lower()
                 if lowered in {"/quit", "/exit", "/q"}:
                     return True, True
+                if lowered == "/mcp" or lowered.startswith("/mcp "):
+                    await _mcp_command(user_input[len("/mcp") :].strip())
+                    return True, False
                 if lowered == "/help":
-                    tool_list = ", ".join(t.name for t in tools)
+                    tool_list = ", ".join(t.name for t in agent.get_tools())
                     _command_print(f"Type your request. Tools: {tool_list}")
                     _command_print(f"Commands: {commands_list}")
                     return True, False
@@ -4859,9 +4988,16 @@ async def main() -> None:
                     renderer.show_panel("".join(output))
                 return handled, should_exit
 
+            async def _mcp_command(arg: str) -> None:
+                state = await _run_mcp_command(mcp_servers, arg, [tool.name for tool in tools])
+                if state is not None:
+                    await _publish_main_event(ConfigurationChanged(name="mcp", value=state, source="interactive"))
+
             def _can_dispatch_during_foreground(user_input: str) -> bool:
                 command = user_input.lower().split(maxsplit=1)[0]
                 if command in {"/help", "/agents", "/agent-actions"}:
+                    return True
+                if user_input.lower() == "/mcp":
                     return True
                 return command in commands and command == user_input.lower()
 
@@ -4877,6 +5013,7 @@ async def main() -> None:
                     "/agent-focus",
                     "/agent-interrupt",
                     "/agent-stop",
+                    "/mcp",
                     *commands,
                 }
 

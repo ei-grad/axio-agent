@@ -373,6 +373,9 @@ axio-repl --transport openai "write tests for src/auth.py"
 | `--sandbox-datasets` | none | Host directory mounted read-only at `/datasets` |
 | `--sandbox-ca-cert` | none | Full CA bundle (system roots plus interception CA) mounted read-only for common clients |
 | `--tools` | all | `all`, `none`, or a comma-separated tool whitelist |
+| `--mcp-config PATH` | none | Additional MCP configuration file, applied last; repeatable |
+| `--isolated` | off | Skip the global and project MCP configuration files |
+| `--why`, `--config-explain` | off | Explain configuration and check MCP servers without a transport, then exit |
 
 Interactive TTY sessions use Powerline presentation by default. It uses filled colour segments with `U+E0B0` (``)
 separators. The terminal font must provide that glyph; the REPL does not substitute a plain-text fallback. Use
@@ -541,6 +544,8 @@ not converted into pending user messages.
 | `/agent-focus <id>` | Change the input target without changing execution mode |
 | `/agent-interrupt [id]` | Interrupt a background agent's current turn; defaults to the focused agent |
 | `/agent-stop [id]` | Stop a background agent; defaults to the focused agent |
+| `/mcp` | Show MCP server states and tool counts |
+| `/mcp reload` | Reread MCP configuration and reconnect the servers |
 | `/help` | List all tools and commands |
 | `/quit`, `/exit`, `/q` | Exit the REPL |
 
@@ -645,6 +650,109 @@ saved to a `.axio-tool-output-<tool>-*.log` file in the project directory; the
 notice in the cut names the file, so the model can read the rest in parts.
 `search_files` also shows a matching line longer than 400 characters as a
 window around the match.
+
+## MCP servers
+
+The REPL connects to the enabled servers from its MCP configuration at startup,
+without asking for confirmation, in both interactive and single-prompt mode.
+Their tools reach the model as `<server>__<tool>` beside the local tools, and
+background and foreground child agents inherit them. Connections close on exit.
+MCP servers run on the host: `--sandbox docker` confines only the local file and
+shell tools. `--tools` selects among the local tools and does not filter MCP tools.
+
+```json
+{
+  "mcpServers": {
+    "local-tools": {
+      "type": "stdio",
+      "command": "my-mcp-server",
+      "args": ["--read-only"]
+    },
+    "company-tools": {
+      "type": "http",
+      "url": "https://tools.example.org/mcp"
+    }
+  }
+}
+```
+
+`type` can be omitted: `command` selects stdio, and `url` selects HTTP.
+
+Configuration layers, from lowest to highest priority:
+
+1. `${XDG_CONFIG_HOME:-$HOME/.config}/axio/mcp.json`.
+2. `<project-root>/.mcp.json`.
+3. `<project-root>/.axio/mcp.local.json`.
+4. Each `--mcp-config PATH`, in command-line order.
+
+The project root is the nearest ancestor of the working directory with a `.git`
+marker, stopping before the home directory, or the working directory itself.
+Entries replace earlier entries with the same server name in full;
+`{"enabled": false}` disables an inherited server. An invalid file stops startup
+with its path and server named, and never falls back to an earlier entry.
+`--isolated` skips the first three layers; explicit `--mcp-config` files still apply.
+
+Stdio commands run without a shell. Relative command paths and `cwd` use the
+configuration file's directory, which is also the default `cwd`; a command
+without `/` uses `PATH`. Children inherit only `PATH`, `HOME`, `USER`, `LOGNAME`,
+`LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TMP`, and `TEMP`. `env` adds values;
+`envFrom` and `headersFrom` map names to host environment variables, and a
+missing variable is an error for that server. Keep credentials out of version control.
+
+A single-prompt run prints a one-line `MCP:` summary to stderr when servers are
+configured. An interactive session shows the server table in the startup panel
+and records the connection state in the semantic journal. `/mcp` shows the table
+again; `/mcp reload` rereads the configuration and reconnects. A reload with an
+invalid file reports it and keeps the running servers. Like other configuration
+commands, a reload entered during a turn waits for the next turn boundary.
+
+Connected servers also publish their resource catalogs and, through the Skills
+resource bridge, skill catalogs. The model reads them with
+`<server>__list_resources`, `<server>__read_resource` and `<server>__read_skill`;
+server instructions and skills appear in the agent's `load_instruction` catalog.
+
+### Explain configuration and check MCP
+
+```bash
+axio-repl --why
+# Equivalent long form:
+axio-repl --config-explain
+```
+
+Both print the configuration layers, whole-entry overrides and effective
+working directories, then connect to each enabled server and print its state
+and tool count, as `/mcp` does. They run before transport selection, need no
+LLM credentials and open no session journal. All connections close before the
+command exits. Values in commands, arguments, environment entries, headers, and
+URL paths and queries are redacted.
+
+### Import MCP configuration
+
+Import is explicit; the REPL does not read another client's files on its own.
+Preview first, then write:
+
+```bash
+axio-repl mcp import --from cursor --scope project --target private
+axio-repl mcp import --from cursor --scope project --target private --write
+```
+
+| Source | `--scope` | Location |
+|---|---|---|
+| Claude Code | `user` | `~/.claude.json`, top-level `mcpServers` |
+| Claude Code | `local` | `~/.claude.json`, `projects[canonical project root].mcpServers` |
+| Claude Code | `project` | `<project-root>/.mcp.json` |
+| Cursor | `user` | `~/.cursor/mcp.json` |
+| Cursor | `project` | `<project-root>/.cursor/mcp.json` |
+
+`--target user` writes the global `mcp.json`, `project` writes `.mcp.json`, and
+`private` writes `.axio/mcp.local.json` (add it to `.gitignore`); files use mode
+`0600`. `--write` preserves the source file. A conflicting server name needs
+`--replace`, which replaces the whole entry; `--server NAME` selects servers.
+A stdio entry without `cwd` needs `--server-cwd PATH`. Exact Claude `${VAR}` and
+Cursor `${env:VAR}` values in `env` or `headers` become `envFrom`/`headersFrom`
+references; other templates, SSE, `envFile` and client-specific authentication
+are rejected. Literal environment values, headers and URL queries require a
+private or user destination. Import never connects to a server or starts a model.
 
 ## Sandbox
 

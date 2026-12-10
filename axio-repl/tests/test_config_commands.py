@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
+import aiohttp
 import pytest
+from aiohttp_tiny_mcp.testing import serving
 from axio_tools_local.paths import LocalPaths as Workspace
 from axio_tools_mcp.import_formats import convert
+from axio_tools_mcp.provider import MCPToolProvider
+from axio_tools_mcp.runtime import MCPRuntime
 
+import axio_repl as repl
 from axio_repl.configuration import ConfigError, load_mcp_config
 from axio_repl.mcp_import import plan_import
+
+from .test_mcp_runtime import registry, stdio
 
 
 def write(path: Path, data: dict[str, Any]) -> bytes:
@@ -29,6 +38,79 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     return Workspace.discover(root, root)
+
+
+@pytest.mark.parametrize("options", [[], ["--why"], ["--config-explain"]])
+def test_startup_preserves_mcp_config_diagnostic(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], options: list[str]
+) -> None:
+    source = workspace.cwd / ".mcp.json"
+    source.write_text('{"mcpServers": secret-invalid-json}')
+    monkeypatch.setattr(sys, "argv", ["axio-repl", "--isolated", "--mcp-config", str(source), *options])
+    with pytest.raises(SystemExit) as error:
+        repl.main_sync()
+    assert error.value.code == 1
+    diagnostic = capsys.readouterr().err
+    assert str(source) in diagnostic
+    assert "JSON" in diagnostic
+    assert "secret-invalid-json" not in diagnostic
+    assert "model catalog is invalid" not in diagnostic
+
+
+@pytest.mark.asyncio
+async def test_explain_aliases_connect_without_model_and_redact_values(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = workspace.cwd
+    (root / "AGENTS.md").write_text("instruction-body-secret")
+    write(
+        root / ".mcp.json",
+        {
+            "mcpServers": {
+                "same": {
+                    "type": "http",
+                    "url": "https://example.test/private-secret?token=query-secret",
+                    "headers": {"Authorization": "header-secret"},
+                },
+                "disabled": {"enabled": False},
+                "local": {"command": "/missing/command-secret", "args": ["arg-secret"], "env": {"KEY": "env-secret"}},
+            }
+        },
+    )
+    write(root / ".axio/mcp.local.json", {"mcpServers": {"same": {"type": "http", "url": "https://other.test/mcp"}}})
+    forbidden = Mock(side_effect=AssertionError("must not start a model"))
+    monkeypatch.setattr(repl, "_select_transport", forbidden)
+    outputs: list[str] = []
+    async with serving(registry()) as url:
+        write(
+            root / ".axio/mcp.local.json",
+            {"mcpServers": {"same": {"type": "http", "url": url}, "stdio": stdio()}},
+        )
+        for alias in ("--config-explain", "--why"):
+            runtime = MCPRuntime()
+            provider = MCPToolProvider()
+            provider.runtime = runtime
+            monkeypatch.setattr("axio_tools_mcp.provider.MCPToolProvider", lambda: provider)
+            monkeypatch.setattr(sys, "argv", ["axio-repl", alias])
+            await repl.main()
+            outputs.append(capsys.readouterr().out)
+            sessions = [server.session for server in runtime.servers if server.session is not None]
+            assert len(sessions) == 2
+            assert all(not session.is_connected for session in sessions)
+            assert not runtime.tools
+    assert outputs[0] == outputs[1]
+    output = outputs[0]
+    assert "secret" not in output
+    assert "shadowed (whole entry replaced)" in output
+    assert 'Server "disabled": disabled' in output
+    assert f"cwd: {root}" in output and "Resolution error:" in output
+    assert "Endpoint origin: http://127.0.0.1:" in output
+    assert "'same'  1  connected" in output
+    assert "'stdio'  3  connected" in output
+    assert "'local'  0  error" in output
+    assert "'disabled'  0  disabled" in output
+    assert "Active: 2; tools: 4" in output
+    forbidden.assert_not_called()
 
 
 def test_claude_user_and_project_local_scopes_are_separate(workspace: Workspace, tmp_path: Path) -> None:
@@ -175,3 +257,23 @@ def test_source_destination_alias_is_rejected(workspace: Workspace) -> None:
     write(workspace.cwd / ".mcp.json", {"mcpServers": {"s": {"type": "http", "url": "https://example.test"}}})
     with pytest.raises(ValueError, match="must differ"):
         plan_import(workspace, "claude", "project", "project")
+
+
+@pytest.mark.asyncio
+async def test_import_cli_preview_and_write_never_select_transport(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write(workspace.cwd / ".cursor/mcp.json", {"mcpServers": {"s": {"url": "https://example.test"}}})
+    forbidden = Mock(side_effect=AssertionError("must remain offline"))
+    monkeypatch.setattr(repl, "_select_transport", forbidden)
+    monkeypatch.setattr(aiohttp, "ClientSession", forbidden)
+    arguments = ["axio-repl", "mcp", "import", "--from", "cursor", "--scope", "project", "--target", "project"]
+    monkeypatch.setattr(sys, "argv", arguments)
+    await repl.main()
+    assert "Preview only" in capsys.readouterr().out
+    assert not (workspace.cwd / ".mcp.json").exists()
+    monkeypatch.setattr(sys, "argv", [*arguments, "--write"])
+    await repl.main()
+    assert "Copied 1" in capsys.readouterr().out
+    assert (workspace.cwd / ".mcp.json").exists()
+    forbidden.assert_not_called()

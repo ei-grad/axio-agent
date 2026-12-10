@@ -29,3 +29,12 @@ def isolated_axio_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     config_dir.mkdir()
     monkeypatch.setenv("AXIO_CONFIG_DIR", str(config_dir))
     return config_dir
+
+
+@pytest.fixture(autouse=True)
+def isolated_xdg_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep the developer's global MCP configuration and AGENTS.md out of main() tests."""
+
+    config_home = tmp_path / "xdg-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    return config_home

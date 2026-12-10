@@ -102,6 +102,12 @@ uv tool install axio-repl --with axio-transport-anthropic
 uv tool install axio-repl --with axio-transport-google
 ```
 
+MCP servers need the `mcp` extra:
+
+```bash
+uv tool install "axio-repl[mcp]"
+```
+
 Or within the monorepo workspace:
 
 ```bash
@@ -360,6 +366,8 @@ turn boundary; it never becomes a pending conversation message.
 | `/max-tokens [val]`  | Show or set maximum output tokens               |
 | `/iterations [val]`  | Show or set the agent iteration limit           |
 | `/debug [on\|off]`   | Show or toggle transport debug logging          |
+| `/mcp`               | Show MCP server states and tool counts          |
+| `/mcp reload`        | Reread MCP configuration and reconnect servers  |
 | `/quit` `/exit` `/q` | Exit the REPL                                   |
 
 ## Foreground and background agents
@@ -442,6 +450,19 @@ their identities for `--resume`.
 | `monitor`        | Wait for agents, tasks, paths, processes, or messages           |
 | `interrupt_agent` | Interrupt a background agent's current turn                   |
 | `stop_agent`     | Stop a background agent                                         |
+
+## MCP servers
+
+At startup the REPL connects to the enabled servers from
+`~/.config/axio/mcp.json`, `<project-root>/.mcp.json`,
+`<project-root>/.axio/mcp.local.json` and each `--mcp-config PATH`, later layers
+replacing same-named entries whole; `--isolated` skips all but the explicit
+files. Their tools appear as `<server>__<tool>` and run on the host, outside a
+Docker sandbox. `axio-repl --why` explains the layers and checks every server
+without a transport; `axio-repl mcp import --from claude|cursor ...` previews and
+copies another client's entries. See the
+[REPL guide](https://github.com/ei-grad/axio-agent/blob/master/docs/guides/axio-repl.md#mcp-servers)
+for the full contract.
 
 ## Transports
 

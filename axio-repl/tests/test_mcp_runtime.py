@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,19 @@ from typing import Any
 import pytest
 from aiohttp_tiny_mcp import Registry
 from aiohttp_tiny_mcp.testing import serving
+from axio.blocks import ToolResultBlock
+from axio.events import IterationEnd, StreamEvent, TextDelta, ToolInputDelta, ToolUseStart
+from axio.messages import Message as AgentMessage
+from axio.models import Capability, ModelRegistry, ModelSpec
+from axio.tool import Tool
+from axio.types import StopReason, Usage
 from axio_tools_local.paths import LocalPaths as Workspace
 from axio_tools_mcp.config import MCPServerConfig
 from axio_tools_mcp.runtime import MCPRuntime, Session
 from pydantic import BaseModel
 
+import axio_repl as repl
+from axio_repl import _mcp
 from axio_repl.configuration import ConfigError, connection_configs, load_mcp_config
 from axio_repl.presentation import describe_mcp
 
@@ -251,3 +260,86 @@ async def test_startup_timeout_is_clear_and_does_not_block_healthy_server(
         assert runtime.servers[0].state == "connected"
     finally:
         await runtime.close()
+
+
+async def test_one_shot_run_gives_the_model_project_mcp_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"s": stdio()}}))
+    offered: list[set[str]] = []
+    results: list[str] = []
+
+    class Transport:
+        name = "stub"
+
+        def __init__(self, **kwargs: object) -> None:
+            self.model = ModelSpec(id="stub/model", capabilities=frozenset({Capability.text, Capability.tool_use}))
+            self.models = ModelRegistry([self.model])
+            self.max_output_tokens: int | None = None
+
+        async def fetch_models(self) -> None:
+            pass
+
+        async def stream(
+            self, messages: list[AgentMessage], tools: list[Tool[Any]], system: str
+        ) -> AsyncIterator[StreamEvent]:
+            offered.append({tool.name for tool in tools})
+            if len(offered) == 1:
+                yield ToolUseStart(index=0, tool_use_id="call", name="s__echo")
+                yield ToolInputDelta(index=0, tool_use_id="call", partial_json='{"message": "loaded"}')
+                yield IterationEnd(iteration=1, stop_reason=StopReason.tool_use, usage=Usage(1, 1))
+                return
+            results.extend(
+                str(block.content)
+                for message in messages
+                for block in message.content
+                if isinstance(block, ToolResultBlock)
+            )
+            yield TextDelta(index=0, delta="done")
+            yield IterationEnd(iteration=2, stop_reason=StopReason.end_turn, usage=Usage(1, 1))
+
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("AXIO_PEER_DIR", str(tmp_path / "peers"))
+    monkeypatch.setattr(repl, "_select_transport", lambda name, credential_override=False: (Transport, ""))
+    monkeypatch.setattr(
+        sys, "argv", ["axio-repl", "--transport", "stub", "--sandbox", "none", "--no-session-log", "go"]
+    )
+
+    await repl.main()
+
+    assert "s__echo" in offered[0] and "read_file" in offered[0]
+    assert results == ["loaded"]
+    assert "MCP: 1/1 servers connected, 3 tools" in capsys.readouterr().err
+
+
+async def test_mcp_command_reloads_and_keeps_servers_on_invalid_configuration(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    config = root / "extra.json"
+    config.write_text(json.dumps({"mcpServers": {"s": stdio()}}))
+    servers = _mcp.MCPServers(Workspace.discover(root, root), [config], isolated=True)
+    servers.load()
+    try:
+        await servers.start()
+        config.write_text(json.dumps({"mcpServers": {"s": stdio(), "t": stdio()}}))
+        with repl._capture_command_output() as output:
+            state = await repl._run_mcp_command(servers, "reload", [])
+        assert state == [
+            {"server": "s", "state": "connected", "tools": 3},
+            {"server": "t", "state": "connected", "tools": 3},
+        ]
+        assert "Active: 2; tools: 6" in "".join(output)
+
+        config.write_text("{not json")
+        with repl._capture_command_output() as output:
+            assert await repl._run_mcp_command(servers, "reload", []) is None
+        assert "MCP configuration unchanged" in "".join(output)
+        assert len(servers.provider.runtime.tools) == 6
+    finally:
+        await servers.close()
+
+    with repl._capture_command_output() as output:
+        assert await repl._run_mcp_command(None, "", []) is None
+    assert "".join(output).strip() == repl.MCP_UNAVAILABLE

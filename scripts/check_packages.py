@@ -26,7 +26,7 @@ SHARED = {
 REQUIRED_INTEGRATIONS = {"axio-repl": {"axio-tools-agents", "axio-tools-local", "axio-transport-openai"}}
 # These application modules are loaded only when their corresponding extra exists.
 OPTIONAL_MODULES = {
-    "axio-repl": {"configuration.py", "mcp_import.py"},
+    "axio-repl": {"configuration.py", "mcp_import.py", "_mcp.py"},
     "axio-tui": {"configuration.py", "mcp_manage.py"},
 }
 
