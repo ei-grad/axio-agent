@@ -143,7 +143,7 @@ from axio_tools_local.skills import LocalSkills
 from axio_tools_local.write_file import write_file
 
 from axio_repl import _agent_config, _history, _journal, _panel, _sandbox, _search, _version
-from axio_repl._accounts import AccountCommands, AccountTransport
+from axio_repl._accounts import AccountCommands, ManagedTransport
 from axio_repl._coordinator import (
     ClaimBatch,
     ContextArrival,
@@ -340,11 +340,11 @@ def _select_transport(name: str | None, credential_override: bool = False) -> tu
         if entry.env_vars and not credential_override and not entry.has_credentials():
             print(f"No API key for {name}. Set {' or '.join(entry.env_vars)}.", file=sys.stderr)
             sys.exit(1)
-        return entry.cls, ""
+        return entry.cls, entry.name
 
     for entry in available.values():
         if entry.auto_select and entry.has_credentials():
-            return entry.cls, ""
+            return entry.cls, entry.name
 
     if discovery.failures:
         # A broken plugin may be the one whose key is set; its metadata never loaded, so name every failure.
@@ -3925,27 +3925,35 @@ def _unsupported_command(message: str) -> Command:
     return Command(report, report)
 
 
-async def _open_account_transport(
+def _is_managed_transport(target: object) -> bool:
+    """Plugins that open their own transports: account transports and plugin objects with ``open()``."""
+    if getattr(target, "auth", None) is not None:
+        return True
+    return not isinstance(target, type) and callable(getattr(target, "open", None))
+
+
+async def _open_managed_transport(
     entry: TransportEntry,
     session: aiohttp.ClientSession,
     stack: AsyncExitStack,
     account: str | None,
     credentials: Path | None,
-) -> AccountTransport:
-    """Offer first-run sign-in, then open the saved account; the stack closes it on exit."""
-    auth = entry.auth
-    assert auth is not None
+    connection: dict[str, Any],
+) -> ManagedTransport:
+    """Offer first-run sign-in for accounts, then open through the plugin; the stack closes it on exit."""
     try:
-        await auth.prompt_login_if_needed(credentials, account)
-        inner = await stack.enter_async_context(entry.open(session=session, account=account, credentials=credentials))
-    # Plugin sign-in and catalog errors are arbitrary; the plugin formats its own recovery text.
+        if entry.auth is not None:
+            await entry.auth.prompt_login_if_needed(credentials, account)
+        opened = entry.open(session=session, account=account, credentials=credentials, **connection)
+        inner = await stack.enter_async_context(opened)
+    # Plugin sign-in, connection and catalog errors are arbitrary; the plugin formats its own recovery text.
     except Exception as error:
         print(f"Cannot open {entry.display_name}: {entry.format_error(error)}", file=sys.stderr)
         sys.exit(1)
     if inner.model is None:
-        print(f"{entry.display_name} account has no available models.", file=sys.stderr)
+        print(f"{entry.display_name} has no available models.", file=sys.stderr)
         sys.exit(1)
-    return AccountTransport(entry, inner)
+    return ManagedTransport(entry, inner)
 
 
 def _mcp_available() -> bool:
@@ -4174,30 +4182,36 @@ async def main() -> None:
     ):
         if recovery is not None and session_journal is None:
             parser.error("recovery stopped because the new session journal could not be opened")
-        transport_cls, _ = (
+        transport_cls, transport_name = (
             _select_transport(args.transport, credential_override=True)
             if api_key is not None
             else _select_transport(args.transport)
         )
         # AGENTS.md files reach the model through the workspace binding below, scoped and refreshed per turn.
         agents_text = f"Agent profile instructions:\n{profile_instructions}" if profile_instructions else ""
-        account_entry = (
-            TransportEntry.from_target(args.transport, transport_cls)
-            if args.transport is not None and getattr(transport_cls, "auth", None) is not None
+        managed_entry = (
+            TransportEntry.from_target(args.transport or transport_name or "transport", transport_cls)
+            if _is_managed_transport(transport_cls)
             else None
         )
+        account_entry = managed_entry if managed_entry is not None and managed_entry.auth is not None else None
         transport: Any
-        if account_entry is not None:
-            if args.transport_base_url is not None or api_key is not None:
-                parser.error(f"transport {args.transport!r} does not accept the configured connection settings")
+        if managed_entry is not None:
+            if account_entry is None and (args.account is not None or args.credentials is not None):
+                parser.error(f"transport {managed_entry.name!r} does not support account settings")
+            if account_entry is not None and (args.transport_base_url is not None or api_key is not None):
+                parser.error(f"transport {managed_entry.name!r} does not accept the configured connection settings")
             for option, value in (
                 ("temperature", args.temperature),
                 ("max_tokens", args.max_tokens),
                 ("debug", args.debug),
             ):
-                if value is not None and value is not False and not getattr(account_entry, f"supports_{option}"):
-                    parser.error(f"transport {args.transport!r} does not support --{option.replace('_', '-')}")
-            transport = await _open_account_transport(account_entry, session, stack, args.account, args.credentials)
+                if value is not None and value is not False and not getattr(managed_entry, f"supports_{option}"):
+                    parser.error(f"transport {managed_entry.name!r} does not support --{option.replace('_', '-')}")
+            connection = {"base_url": args.transport_base_url, "api_key": api_key}
+            transport = await _open_managed_transport(
+                managed_entry, session, stack, args.account, args.credentials, connection
+            )
         else:
             if args.account is not None or args.credentials is not None:
                 parser.error(f"transport {args.transport!r} does not support account settings")
@@ -4241,14 +4255,14 @@ async def main() -> None:
             "/max-tokens": Command(lambda: _show_max_tokens(transport), lambda a: _apply_max_tokens(transport, a)),
             "/debug": Command(lambda: _show_debug(transport), lambda a: _apply_debug(transport, a)),
         }
-        if account_entry is not None:
+        if managed_entry is not None:
             for command_name, setting in (
                 ("/temperature", "temperature"),
                 ("/max-tokens", "max_tokens"),
                 ("/debug", "debug"),
             ):
-                if not getattr(account_entry, f"supports_{setting}"):
-                    unsupported = f"Transport {account_entry.name!r} does not support {setting.replace('_', ' ')}."
+                if not getattr(managed_entry, f"supports_{setting}"):
+                    unsupported = f"Transport {managed_entry.name!r} does not support {setting.replace('_', ' ')}."
                     commands[command_name] = _unsupported_command(unsupported)
         with _command_theme(theme):
             _apply_cli_args(args, commands)
@@ -4345,7 +4359,7 @@ async def main() -> None:
             await _publish_main_event(ConfigurationChanged(name="mcp", value=mcp_servers.state(), source="startup"))
         account_commands: AccountCommands | None = None
         if account_entry is not None:
-            assert isinstance(transport, AccountTransport)
+            assert isinstance(transport, ManagedTransport)
 
             async def _open_account(account_id: str) -> Any:
                 return await stack.enter_async_context(

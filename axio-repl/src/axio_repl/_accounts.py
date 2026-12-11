@@ -1,4 +1,4 @@
-"""Account transports (ChatGPT, Antigravity) behind the REPL's single mutable transport handle."""
+"""Plugin-opened and account transports behind the REPL's single mutable transport handle."""
 
 from __future__ import annotations
 
@@ -24,14 +24,15 @@ LOGIN_HINT = (
 )
 
 
-class AccountTransport:
-    """Keep one object for the session while the account transport underneath changes.
+class ManagedTransport:
+    """Keep one object for the session while the plugin-opened transport underneath changes.
 
     The REPL changes models by assigning ``transport.model`` and keeps the same
-    transport object in its commands, effort control and agent. Account
-    transports pin a model per instance and switch accounts by opening a new
-    transport, so assignments here go through the plugin's model selection and
-    account switches replace ``inner``. Other attributes pass through.
+    transport object in its commands, effort control and agent. Plugin-opened
+    transports may pin a model per instance, and account transports switch
+    accounts by opening a new transport, so assignments here go through the
+    plugin's model selection and account switches replace ``inner``. Other
+    attributes pass through.
     """
 
     def __init__(self, entry: TransportEntry, inner: Any) -> None:
@@ -49,9 +50,9 @@ class AccountTransport:
         else:
             setattr(self.inner, name, value)
 
-    def __copy__(self) -> AccountTransport:
+    def __copy__(self) -> ManagedTransport:
         # A child agent resets usage and per-turn state on its copy; the account session stays shared.
-        return AccountTransport(self.entry, copy.copy(self.inner))
+        return ManagedTransport(self.entry, copy.copy(self.inner))
 
     def switch(self, inner: Any) -> None:
         object.__setattr__(self, "inner", inner)
@@ -82,7 +83,7 @@ class AccountCommands:
 
     def __init__(
         self,
-        transport: AccountTransport,
+        transport: ManagedTransport,
         credentials: Path | None,
         open_account: Callable[[str], Awaitable[Any]],
         on_switch: Callable[[], Awaitable[None]],

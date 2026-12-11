@@ -122,3 +122,63 @@ axio_repl.main_sync()
     )
     assert result.returncode == 0, result.stderr
     assert "--transport" in result.stdout
+
+
+class _FixtureEntryPoint:
+    name = "fixture-plugin"
+
+    @staticmethod
+    def load() -> object:
+        from fixture_transport import plugin
+
+        return plugin
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_plugin_transport_runs_a_one_shot_prompt_and_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], explicit: bool
+) -> None:
+    import axio_repl
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / "fixtures" / "transport-plugin" / "src"))
+    from fixture_transport import plugin
+
+    monkeypatch.setattr(plugin, "opened", [])
+    monkeypatch.setattr(axio_repl, "entry_points", lambda *, group: [_FixtureEntryPoint()])
+    monkeypatch.setenv("AXIO_FIXTURE_API_KEY", "fixture")
+    monkeypatch.setenv("AXIO_PEER_DIR", str(tmp_path / "peers"))
+    monkeypatch.chdir(tmp_path)
+    transport = ["--transport", "fixture-plugin"] if explicit else []
+    arguments = ["--model", "fixture-second", "--sandbox", "none", "--no-session-log", "hello"]
+    monkeypatch.setattr(sys, "argv", ["axio-repl", *transport, *arguments])
+
+    await axio_repl.main()
+
+    assert "fixture reply from fixture-second" in capsys.readouterr().out
+    # The plugin opened one transport; the model switch cloned it, and exit closed the opened one.
+    assert len(plugin.opened) == 1 and plugin.opened[0].closed
+    assert plugin.opened[0].session.closed
+
+
+@pytest.mark.asyncio
+async def test_plugin_transport_rejects_settings_it_does_not_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import axio_repl
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / "fixtures" / "transport-plugin" / "src"))
+    from fixture_transport import plugin
+
+    monkeypatch.setattr(plugin, "opened", [])
+    monkeypatch.setattr(axio_repl, "entry_points", lambda *, group: [_FixtureEntryPoint()])
+    monkeypatch.setenv("AXIO_FIXTURE_API_KEY", "fixture")
+    monkeypatch.chdir(tmp_path)
+    for flags in (["--temperature", "0.5"], ["--account", "x"]):
+        monkeypatch.setattr(
+            sys, "argv", ["axio-repl", "--transport", "fixture-plugin", *flags, "--no-session-log", "hi"]
+        )
+        with pytest.raises(SystemExit) as raised:
+            await axio_repl.main()
+        assert raised.value.code == 2
+    assert plugin.opened == []

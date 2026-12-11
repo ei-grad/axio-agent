@@ -38,6 +38,9 @@ credentials are present (usually an API key variable such as `OPENAI_API_KEY`).
 Account transports, `llama-cpp` and `openai-custom` are never picked
 automatically. When nothing qualifies, the REPL names the variables it checked,
 the account transports, and any transport package that failed to load, then exits.
+A third-party transport registered as a plugin object with `open()` is opened
+through that method and closed on exit; settings its catalogue entry marks as
+unsupported (`--temperature`, `--max-tokens`, `--debug`) are rejected at startup.
 
 ## Account transports
 

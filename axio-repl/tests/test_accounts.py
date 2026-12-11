@@ -27,7 +27,7 @@ from axio_transport_openai.session import ChatGPTSession
 from axio_transport_openai.subscription import ChatGPTResponses
 
 import axio_repl as repl
-from axio_repl._accounts import LOGIN_HINT, AccountCommands, AccountTransport
+from axio_repl._accounts import LOGIN_HINT, AccountCommands, ManagedTransport
 
 CATALOG = {
     "models": [
@@ -177,7 +177,7 @@ PLAIN = ModelSpec("plain", frozenset({Capability.text}))
 
 def test_model_assignment_selects_through_the_plugin_and_copies_stay_independent() -> None:
     first = Inner(REASONING)
-    transport = AccountTransport(TransportEntry.from_target("fixture", Plugin), first)
+    transport = ManagedTransport(TransportEntry.from_target("fixture", Plugin), first)
 
     transport.model = PLAIN
     assert transport.inner is not first and transport.model is PLAIN and first.model is REASONING
@@ -190,7 +190,7 @@ def test_model_assignment_selects_through_the_plugin_and_copies_stay_independent
 
 
 def test_effort_maps_to_the_models_reasoning_levels() -> None:
-    transport = AccountTransport(TransportEntry.from_target("fixture", Plugin), Inner(REASONING))
+    transport = ManagedTransport(TransportEntry.from_target("fixture", Plugin), Inner(REASONING))
 
     state = transport.configure_effort("high")
     assert (state.mechanism, transport.reasoning_effort, state.allowed) == (
@@ -232,7 +232,7 @@ class FakeAuth:
 async def test_account_commands_list_switch_and_log_out() -> None:
     auth = FakeAuth()
     plugin = type("AuthPlugin", (Plugin,), {"auth": auth, "format_error": FakeAuth.format_error})
-    transport = AccountTransport(TransportEntry.from_target("fixture", plugin), Inner(PLAIN))
+    transport = ManagedTransport(TransportEntry.from_target("fixture", plugin), Inner(PLAIN))
     output: list[str] = []
     events: list[str] = []
 
@@ -288,8 +288,8 @@ def test_auto_selection_follows_catalogue_metadata(
     assert "--transport subscription" in error
 
     monkeypatch.setenv("KEYED_KEY", "set")
-    assert repl._select_transport(None) == (keyed, "")
-    assert repl._select_transport("subscription") == (subscription, "")
+    assert repl._select_transport(None) == (keyed, "keyed")
+    assert repl._select_transport("subscription") == (subscription, "subscription")
 
 
 def test_registered_account_transports_are_listed() -> None:
