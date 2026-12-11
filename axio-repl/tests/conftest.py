@@ -39,3 +39,10 @@ def isolated_xdg_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
     monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
     return config_home
+
+
+@pytest.fixture(autouse=True)
+def ambient_color_preference(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make presentation independent of the developer's NO_COLOR; tests that need it set it."""
+
+    monkeypatch.delenv("NO_COLOR", raising=False)

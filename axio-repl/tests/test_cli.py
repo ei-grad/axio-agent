@@ -1165,6 +1165,8 @@ async def test_queued_input_keeps_a_completed_tool_result_in_the_next_provider_c
         return entry
 
     journal_root = tmp_path / "journals"
+    # The assertions below read plain transcript text; interactive sessions keep theme colours otherwise.
+    monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setenv("AXIO_PEER_DIR", str(tmp_path / "peers"))
     monkeypatch.setattr(axio_repl, "resolve_effective_username", lambda: "alice")
     monkeypatch.setattr(axio_repl, "_select_transport", lambda _name: (ToolTransport, ""))
