@@ -282,6 +282,45 @@ async def test_cancelled_turn_commits_a_dispatch_that_won_the_completion_race() 
     ] == [("call-1", "instant", False, "actual result")]
 
 
+async def test_preempted_turn_keeps_an_instant_result_when_preflight_delayed_its_start() -> None:
+    async def instant_tool() -> str:
+        return "actual result"
+
+    async def slow_preflight(blocks: list[ToolUseBlock], iteration: int) -> list[ToolResultBlock]:
+        # Preflight hooks read instruction files off the event loop.
+        await asyncio.to_thread(lambda: None)
+        await asyncio.to_thread(lambda: None)
+        return []
+
+    sink = _RecordingDeferredSink()
+    context = MemoryContextStore()
+    agent = Agent(
+        system="test",
+        tools=[Tool[Any](name="instant", handler=instant_tool)],
+        transport=StubTransport([make_tool_use_response("instant", "call-1", {})]),
+        deferred_tool_sink=sink,
+        before_tools=slow_preflight,
+    )
+
+    async def consume() -> None:
+        async for _event in agent.run_stream("run", context):
+            pass
+
+    turn = asyncio.create_task(consume())
+    await asyncio.wait_for(sink.started.wait(), timeout=1)
+    # Preempted while the batch is still in preflight, before any handler exists.
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+
+    assert sink.events == ["started", "finished"]
+    history = await context.get_history()
+    results = [block for block in history[-1].content if isinstance(block, ToolResultBlock)]
+    assert [(result.tool_use_id, result.content, result.is_error) for result in results] == [
+        ("call-1", "actual result", False)
+    ]
+
+
 async def test_host_can_stop_before_the_next_provider_request_after_tool_result_commit() -> None:
     async def instant_tool() -> str:
         return "actual result"

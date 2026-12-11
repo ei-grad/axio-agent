@@ -176,14 +176,25 @@ class ToolExecutionTiming:
     duration_seconds: float
 
 
+def _finished_event() -> asyncio.Event:
+    event = asyncio.Event()
+    event.set()
+    return event
+
+
 @dataclass(frozen=True, slots=True)
 class ToolDispatch:
-    """One concurrent tool batch whose task can outlive its originating turn."""
+    """One concurrent tool batch whose task can outlive its originating turn.
+
+    ``handlers_started`` is set once the batch's before-tools hooks have
+    finished and its handler tasks exist, or the batch ended before that.
+    """
 
     blocks: tuple[ToolUseBlock, ...]
     task: asyncio.Task[list[ToolResultBlock]]
     owner: str | None
     timings: dict[str, ToolExecutionTiming] = field(default_factory=dict)
+    handlers_started: asyncio.Event = field(default_factory=_finished_event)
 
 
 class DeferredToolSink(Protocol):
@@ -665,6 +676,7 @@ class Agent:
         iteration: int,
         output_queue: asyncio.Queue[ToolOutputDelta | None],
         execution_timings: dict[str, ToolExecutionTiming] | None = None,
+        handlers_started: asyncio.Event | None = None,
     ) -> list[ToolResultBlock]:
         """Like dispatch_tools but pushes ToolOutputDelta events for streaming tools."""
         logger.info("Dispatching %d tool(s) with streaming: %r", len(blocks), blocks)
@@ -726,6 +738,8 @@ class Agent:
             )
 
         tasks = [asyncio.create_task(_run_one(block)) for block in runnable]
+        if handlers_started is not None:
+            handlers_started.set()
         try:
             results = [*deferred, *await asyncio.gather(*tasks)]
         except BaseException:
@@ -1030,6 +1044,7 @@ class Agent:
         try:
             if runnable:
                 output_queue: asyncio.Queue[ToolOutputDelta | None] = asyncio.Queue()
+                handlers_started = asyncio.Event()
 
                 async def dispatch_and_signal() -> list[ToolResultBlock]:
                     try:
@@ -1038,12 +1053,16 @@ class Agent:
                             iteration,
                             output_queue,
                             execution_timings,
+                            handlers_started,
                         )
                     finally:
+                        handlers_started.set()
                         output_queue.put_nowait(None)
 
                 dispatch_task = asyncio.create_task(dispatch_and_signal())
-                dispatch = ToolDispatch(tuple(runnable), dispatch_task, notify.current_owner(), execution_timings)
+                dispatch = ToolDispatch(
+                    tuple(runnable), dispatch_task, notify.current_owner(), execution_timings, handlers_started
+                )
                 if self.deferred_tool_sink is not None:
                     self.deferred_tool_sink.dispatch_started(dispatch)
                 while (delta := await output_queue.get()) is not None:
@@ -1071,6 +1090,9 @@ class Agent:
                         dispatch
                     )
                     if prefer_deferral and not dispatch_task.done():
+                        # Handlers start only after the preflight hooks; give an instant handler the
+                        # same chance to finish whether or not this batch had a preflight.
+                        await dispatch.handlers_started.wait()
                         for _ in range(2):
                             await asyncio.sleep(0)
                             if dispatch_task.done():

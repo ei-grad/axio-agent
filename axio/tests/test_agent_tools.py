@@ -866,8 +866,9 @@ class TestDispatchThatBreaksInsteadOfFinishing:
                 iteration: int,
                 output_queue: asyncio.Queue[Any],
                 execution_timings: dict[str, ToolExecutionTiming] | None = None,
+                handlers_started: asyncio.Event | None = None,
             ) -> list[ToolResultBlock]:
-                del execution_timings
+                del execution_timings, handlers_started
                 raise RuntimeError("the dispatch itself broke")
 
         agent = _Broken(
