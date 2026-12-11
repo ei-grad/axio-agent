@@ -127,12 +127,13 @@ class AccountCommands:
             if not argument:
                 self.output(await auth.describe_accounts(self.credentials, self.transport.inner))
                 return None
-            self.transport.switch(await self.open_account(argument))
+            opened = await self.open_account(argument)
             await auth.select_account(self.credentials, argument)
-            await self.on_switch()
         # Plugin auth and catalog errors are arbitrary; the plugin formats its own recovery text.
         except Exception as error:
             self.output(entry.format_error(error))
             return None
+        self.transport.switch(opened)
+        await self.on_switch()
         self.output(f"{entry.display_name} account ready. Model: {self.transport.model.id}. History cleared.")
         return argument

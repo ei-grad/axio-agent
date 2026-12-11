@@ -215,6 +215,8 @@ class FakeAuth:
         return f"a  active\nb  ({credentials})"
 
     async def select_account(self, credentials: Path | None, account: str) -> None:
+        if account == "unselectable":
+            raise RuntimeError("store is read-only")
         self.selected.append(account)
 
     async def logout(self, transport: Inner) -> None:
@@ -256,6 +258,8 @@ async def test_account_commands_list_switch_and_log_out() -> None:
     assert output.pop() == "Fixture account ready. Model: thinker. History cleared."
     assert await commands.run("/account broken") is None
     assert output.pop() == "formatted: no such account" and commands.account_id == "b"
+    assert await commands.run("/account unselectable") is None
+    assert output.pop() == "formatted: store is read-only" and commands.account_id == "b"
     assert await commands.run("/login") is None
     assert output.pop() == LOGIN_HINT
     assert await commands.run("/logout") == ""
