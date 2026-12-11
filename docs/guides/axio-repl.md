@@ -810,6 +810,37 @@ references; other templates, SSE, `envFile` and client-specific authentication
 are rejected. Literal environment values, headers and URL queries require a
 private or user destination. Import never connects to a server or starts a model.
 
+## Third-party tools and providers
+
+Installed packages extend the REPL through two entry point groups. An
+`axio.tools` entry is a plain async tool handler; an `axio.tools.providers`
+entry is a provider factory whose instance offers tools and instructions:
+
+```toml
+[project.entry-points."axio.tools"]
+lookup = "my_package.tools:lookup"
+
+[project.entry-points."axio.tools.providers"]
+my-guides = "my_package.provider:Provider"
+```
+
+Providers start with `{"application": "repl", "local": LocalOptions(...)}` as
+their configuration and close on exit. Their instructions join the
+`load_instruction` catalog; a provider may also expose `bind(agent)`, which the
+REPL calls for the main agent and every child agent. `/skills` lists provider
+instructions, and `/skills reload` and `/mcp reload` call `refresh(config=...)`
+on providers that implement it.
+
+Plain tools join the local tools before `--tools` selects among them. The REPL
+keeps building its own file, shell, agent and MCP tools, so entries from
+`axio-tools-local`, `axio-tools-agents` and `axio-tools-mcp` are not loaded
+again. A transport package's tools, such as `generate_image`,
+`generate_video` and `google_search` from `axio-transport-google`, appear only
+when the active transport comes from that package. A plugin that fails to
+load or start, or a tool name that is already taken, is reported on stderr and
+skipped; other plugins still load. Plugin tools run on the host even under
+`--sandbox docker`.
+
 ## Sandbox
 
 `--sandbox` decides where those tools act. The default is `auto`: a container is

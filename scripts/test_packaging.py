@@ -178,6 +178,38 @@ def repl(*arguments, code=0):
     assert result.returncode == code, (arguments, result.returncode, result.stdout, result.stderr)
     return result.stdout + result.stderr
 
+async def repl_provider():
+    import axio_repl
+    from axio.blocks import ToolResultBlock
+    from axio.models import Capability, ModelRegistry, ModelSpec
+    from axio.testing import make_text_response, make_tool_use_response
+    from fixture_transport import instructions
+    script = [
+        make_tool_use_response('load_instruction', 'load', {'id': 'fixture:tools'}),
+        make_tool_use_response('fixture_answer', 'answer', {'message': 'fixture'}),
+        make_text_response('fixture done'),
+    ]
+    results = []
+    class Scripted:
+        name = 'scripted'
+        def __init__(self, **kwargs):
+            self.model = ModelSpec('scripted', frozenset({Capability.text, Capability.tool_use}))
+            self.models = ModelRegistry([self.model])
+            self.max_output_tokens = None
+            self.calls = 0
+        async def fetch_models(self):
+            pass
+        async def stream(self, messages, tools, system):
+            results.extend(str(b.content) for b in messages[-1].content if isinstance(b, ToolResultBlock))
+            self.calls += 1
+            for event in script[self.calls - 1]:
+                yield event
+    axio_repl._select_transport = lambda name, credential_override=False: (Scripted, '')
+    sys.argv = ['axio-repl', '--transport', 'scripted', '--sandbox', 'none', '--no-session-log', 'use it']
+    await axio_repl.main()
+    assert 'fixture tool answer' in results, results
+    assert instructions.opened and all(p.closed for p in instructions.opened)
+
 if case.startswith('repl'):
     import axio_repl
     repl('--version')
@@ -199,6 +231,8 @@ if case.startswith('repl'):
             '--sandbox', 'none', '--no-session-log', 'hello',
         )
         assert 'fixture reply from fixture-second' in output, output
+    if 'provider' in case:
+        asyncio.run(repl_provider())
 elif case.startswith('tui'):
     os.environ['AXIO_FIXTURE_API_KEY'] = 'fixture'
     asyncio.run(tui())

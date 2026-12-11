@@ -455,6 +455,14 @@ their identities for `--resume`.
 | `interrupt_agent` | Interrupt a background agent's current turn                   |
 | `stop_agent`     | Stop a background agent                                         |
 
+## Third-party tools
+
+Installed `axio.tools` handlers and `axio.tools.providers` providers join the
+agent's tools and instruction catalog; `/skills reload` and `/mcp reload`
+refresh providers. A transport package's tools are offered only with that
+package's transport. See the
+[REPL guide](https://github.com/ei-grad/axio-agent/blob/master/docs/guides/axio-repl.md#third-party-tools-and-providers).
+
 ## MCP servers
 
 At startup the REPL connects to the enabled servers from

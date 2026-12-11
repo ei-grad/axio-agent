@@ -166,6 +166,7 @@ from axio_repl._multiplexer import (
     normalize_agent_name,
     sanitize_identity_component,
 )
+from axio_repl._plugins import ToolPlugins
 from axio_repl._powerline import agent_header
 from axio_repl._recovery import RecoveryError, RecoveryMaterialization, materialize_recovery
 from axio_repl._terminal import TerminalUI
@@ -4041,12 +4042,18 @@ async def _run_mcp_command(
 
 
 async def _run_skills_command(
-    local: WorkspaceInstructions, servers: _mcp.MCPServers | None, arg: str
+    local: WorkspaceInstructions,
+    servers: _mcp.MCPServers | None,
+    arg: str,
+    plugins: ToolPlugins | None = None,
+    plugin_configuration: dict[str, Any] | None = None,
 ) -> list[str] | None:
-    """List local and MCP skills in the command panel; return the local skill names after a reload."""
+    """List local, MCP and provider skills in the command panel; return the local skill names after a reload."""
     names = None
     if arg == "reload":
         await local.reload()
+        if plugins is not None:
+            await plugins.refresh(plugin_configuration or {}, _command_print)
         names = sorted(skill.name for skill in local.skills.catalog.skills.values())
     elif arg:
         _command_print("Usage: /skills [reload]")
@@ -4054,6 +4061,9 @@ async def _run_skills_command(
     _command_print(describe_local_skills(local.skills))
     if servers is not None:
         _command_print(describe_mcp_skills(servers.provider.runtime))
+    if plugins is not None:
+        for instruction in plugins.instructions():
+            _command_print(f"{instruction.id}: {instruction.summary}")
     return names
 
 
@@ -4273,31 +4283,47 @@ async def main() -> None:
             )
         except RuntimeError as exc:
             parser.error(str(exc))
+        local_options = LocalOptions(
+            workspace.cwd,
+            workspace.roots,
+            args.isolated,
+            tuple(args.instructions_file),
+            tuple(args.skills_dir),
+            args.instructions_max_bytes,
+        )
+        plugin_configuration: dict[str, Any] = {"application": "repl", "local": local_options}
+        # Third-party plugin tools run on the host even when the local tools run in a sandbox.
+        tool_plugins = ToolPlugins()
+        await tool_plugins.start(
+            stack,
+            plugin_configuration,
+            reserved={*(tool.name for tool in tools), "load_instruction", "read_local_skill"},
+            transport_name=args.transport or transport_name or None,
+        )
+        tools = [*tools, *tool_plugins.tools]
+        bind_transport_tools = getattr(transport_cls, "bind_tools", None)
+        if callable(bind_transport_tools):
+            bind_transport_tools(transport.inner if isinstance(transport, ManagedTransport) else transport)
+            stack.callback(bind_transport_tools, None)
         try:
             tools = _select_configured_tools(args.tools, tools)
         except ValueError as error:
             parser.error(str(error))
         if args.prompt is not None:
             print(f"Tools: {sandbox_desc}", file=sys.stderr)
+
+        def _reserved_tool_names() -> list[str]:
+            provided = (tool.name for provider in tool_plugins.providers.values() for tool in provider.all_tools)
+            return [*(tool.name for tool in tools), *provided]
+
         if mcp_servers is not None:
             stack.push_async_callback(mcp_servers.close)
             # MCP servers run on the host even when the local tools run in a sandbox.
-            await mcp_servers.start(tool.name for tool in tools)
+            await mcp_servers.start(_reserved_tool_names())
             if args.prompt is not None and mcp_servers.configured:
                 print(mcp_servers.summary(), file=sys.stderr)
         workspace_instructions = WorkspaceInstructions()
-        await workspace_instructions.init(
-            config={
-                "local": LocalOptions(
-                    workspace.cwd,
-                    workspace.roots,
-                    args.isolated,
-                    tuple(args.instructions_file),
-                    tuple(args.skills_dir),
-                    args.instructions_max_bytes,
-                )
-            }
-        )
+        await workspace_instructions.init(config={"local": local_options})
         system = _build_runtime_system_prompt(
             tool_root,
             transport.model,
@@ -4317,9 +4343,13 @@ async def main() -> None:
             # The workspace is mounted at the same path in a Docker sandbox, so the saved output is
             # readable by the model's tools either way.
             tool_result_limit=ToolResultLimit(spill_dir=tool_root),
-            providers=[mcp_servers.provider] if mcp_servers is not None else [],
+            providers=[
+                *([mcp_servers.provider] if mcp_servers is not None else []),
+                *tool_plugins.providers.values(),
+            ],
         )
         workspace_instructions.bind(agent)
+        tool_plugins.bind(agent)
         ctx = ObservedContextStore(MemoryContextStore(), event_hub)
         set_session_event_hub(event_hub)
         parent_peer_id: str | None = None
@@ -4369,6 +4399,9 @@ async def main() -> None:
             async def _after_account_switch() -> None:
                 # The new account's catalogue decides the model; this also rebuilds the prompt and effort.
                 commands["/model"].apply(transport.model.id)
+                if callable(bind_transport_tools):
+                    bind_transport_tools(None)
+                    bind_transport_tools(transport.inner)
                 await ctx.clear()
 
             account_commands = AccountCommands(
@@ -4435,6 +4468,7 @@ async def main() -> None:
                 before_next_provider_request=None if foreground else agent.before_next_provider_request,
             )
             workspace_instructions.bind(child)
+            tool_plugins.bind(child)
             return child, child_ctx
 
         async def _make_spawn_agent(inherit_context: bool) -> tuple[Agent, ContextStore]:
@@ -5098,7 +5132,11 @@ async def main() -> None:
                     return True, False
                 if lowered == "/skills" or lowered.startswith("/skills "):
                     skills = await _run_skills_command(
-                        workspace_instructions, mcp_servers, user_input[len("/skills") :].strip()
+                        workspace_instructions,
+                        mcp_servers,
+                        user_input[len("/skills") :].strip(),
+                        tool_plugins,
+                        plugin_configuration,
                     )
                     if skills is not None:
                         await _publish_main_event(
@@ -5199,7 +5237,9 @@ async def main() -> None:
                 return handled, should_exit
 
             async def _mcp_command(arg: str) -> None:
-                state = await _run_mcp_command(mcp_servers, arg, [tool.name for tool in tools])
+                state = await _run_mcp_command(mcp_servers, arg, _reserved_tool_names())
+                if arg == "reload":
+                    await tool_plugins.refresh(plugin_configuration, _command_print)
                 if state is not None:
                     await _publish_main_event(ConfigurationChanged(name="mcp", value=state, source="interactive"))
 
