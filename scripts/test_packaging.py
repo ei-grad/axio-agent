@@ -17,6 +17,7 @@ PACKAGES = (
     "axio-sse",
     "axio-responses",
     "axio-context-sqlite",
+    "axio-tools-agents",
     "axio-tools-local",
     "axio-tools-mcp",
     "axio-transport-google",
@@ -62,7 +63,9 @@ for package in ('axio-tools-local', 'axio-tools-mcp', 'axio-context-sqlite', 'ax
         'axio-tools-local': 'local', 'axio-tools-mcp': 'mcp',
         'axio-context-sqlite': 'history', 'axio-tui-guards': 'guards',
     }[package]
-    assert (package in installed) == (requested in case.split('-')), (case, package, installed)
+    # The REPL depends on the local tools; for it the 'local' extra only restates that.
+    expected = requested in case.split('-') or (case.startswith('repl') and package == 'axio-tools-local')
+    assert (package in installed) == expected, (case, package, installed)
 if case in ('core', 'local', 'mcp', 'google', 'anthropic', 'guards'):
     assert 'axio-tui' not in installed and 'textual' not in installed
 if case == 'google':
@@ -168,20 +171,34 @@ async def tui():
         from fixture_transport import plugin
         assert plugin.opened and all(p.closed and p.session.closed for p in plugin.opened)
 
+def repl(*arguments, code=0):
+    import subprocess
+    command = [str(Path(sys.executable).parent / 'axio-repl'), *arguments]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    assert result.returncode == code, (arguments, result.returncode, result.stdout, result.stderr)
+    return result.stdout + result.stderr
+
 if case.startswith('repl'):
     import axio_repl
-    os.environ['AXIO_FIXTURE_API_KEY'] = 'fixture'
-    sys.argv = ['axio-repl', '--isolated']
-    commands = ['/skills', '/skills reload', '/mcp', 'hello', '/quit']
-    axio_repl._read_input = iter(commands).__next__
-    axio_repl.setup_history = lambda: None
-    axio_repl.main_sync()
-    if 'provider' in case:
-        from fixture_transport import instructions
-        assert instructions.opened and all(p.closed for p in instructions.opened)
+    repl('--version')
+    Path('skills/plan').mkdir(parents=True)
+    Path('skills/plan/SKILL.md').write_text('---\nname: plan\ndescription: Plan work\n---\nSteps.\n')
+    assert 'local:plan' in repl('--isolated', '--skills-dir', 'skills', '--skills-list')
+    explained = repl('--isolated', '--why')
+    if 'mcp' in case:
+        assert 'MCP connection check' in explained, explained
+        Path('extra.json').write_text('{"mcpServers": {}}')
+        repl('--isolated', '--mcp-config', 'extra.json', '--why')
+    else:
+        assert 'MCP is unavailable' in explained, explained
+        assert 'MCP is unavailable' in repl('--mcp-config', 'extra.json', '--why', code=2)
     if 'transport' in case:
-        from fixture_transport import plugin
-        assert plugin.opened and all(p.closed and p.session.closed for p in plugin.opened)
+        os.environ['AXIO_FIXTURE_API_KEY'] = 'fixture'
+        output = repl(
+            '--isolated', '--transport', 'fixture', '--model', 'fixture-second',
+            '--sandbox', 'none', '--no-session-log', 'hello',
+        )
+        assert 'fixture reply from fixture-second' in output, output
 elif case.startswith('tui'):
     os.environ['AXIO_FIXTURE_API_KEY'] = 'fixture'
     asyncio.run(tui())
