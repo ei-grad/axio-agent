@@ -9,8 +9,9 @@ Persistence controls lifetime. It does not control size.
 ## Outcome
 
 Tool handlers return bounded text, and `AutoCompactStore` summarizes older
-messages when actual provider usage crosses a configured input threshold.
-Recent messages remain verbatim.
+messages before a request that would cross a configured input threshold, or
+that the provider refused as too long. Recent messages and the user's own
+messages remain verbatim.
 
 ## Fast Track
 
@@ -103,7 +104,7 @@ turn.
 
 - [ ] Every potentially large tool has an explicit output bound.
 - [ ] `AutoCompactStore` wraps the durable SQLite store.
-- [ ] Compaction uses real `IterationEnd` input usage.
+- [ ] Compaction sizes the next request from real `IterationEnd` input usage.
 - [ ] `keep_recent` is chosen as a message count.
 - [ ] Cumulative input and output totals survive compaction.
 - [ ] A failed summary leaves the original history available.

@@ -139,6 +139,11 @@ def materialize_recovery(events_path: Path) -> RecoveryMaterialization:
                     _message_text(message)
                 )
             continue
+        if kind == "context_cleared":
+            # Compaction and an account switch rewrite the history: what follows replaces it.
+            if _string(record.get("agent_id"), "context_cleared.agent_id") == "main":
+                messages.clear()
+            continue
         if kind == "turn_checkpoint":
             record_agent_id = _string(record.get("agent_id"), "turn_checkpoint.agent_id")
             if turn_id is None:

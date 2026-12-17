@@ -15,7 +15,7 @@ from typing import Any, ClassVar, Literal, Self
 import aiohttp
 from axio.effort import EFFORT_LEVELS, EffortLevel, EffortMechanism, EffortState, PromptEffortAdapter, parse_effort
 from axio.events import StreamEvent
-from axio.exceptions import StreamError
+from axio.exceptions import ContextOverflowError, StreamError, is_context_overflow
 from axio.messages import Message
 from axio.models import Capability, ModelRegistry, ModelSpec
 from axio.tool import Tool
@@ -508,7 +508,8 @@ class _OpenAIHTTPTransport(CompletionTransport, EmbeddingTransport):
                         )
                     else:
                         logger.error("HTTP %d from %s: %s", resp.status, url, body)
-                        raise StreamError(f"OpenAI-compatible API error {resp.status}: {body}")
+                        error_type = ContextOverflowError if is_context_overflow(body) else StreamError
+                        raise error_type(f"OpenAI-compatible API error {resp.status}: {body}")
             except aiohttp.ClientError as exc:
                 last_exc = StreamError(str(exc))
                 logger.warning("Connection error (attempt %d/%d): %s", attempt, self.max_retries, exc)

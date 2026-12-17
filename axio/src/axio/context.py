@@ -98,6 +98,16 @@ class ContextStore(ABC):
         cur_in, cur_out = await self.get_context_tokens()
         await self.set_context_tokens(cur_in + input_tokens, cur_out + output_tokens)
 
+    async def make_room(self, *, overflowed: bool = False) -> bool:
+        """Shrink the history before the agent's next request, if this store manages its size.
+
+        The agent calls it before every request, and again with *overflowed* set when the
+        provider rejected a request as longer than the model's context window. Returns whether
+        the history changed. The default store keeps everything; a wrapping store must
+        delegate this, or the store it wraps never gets the chance.
+        """
+        return False
+
     @classmethod
     async def from_history(cls, history: list[Message]) -> Self:
         """Create a new ContextStore pre-populated with *history*."""

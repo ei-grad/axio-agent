@@ -410,9 +410,8 @@ history when token usage crosses a threshold.
 ### AutoCompactStore
 
 `AutoCompactStore` wraps any `ContextStore` backend and compacts it
-transparently. It intercepts `add_context_tokens()`, which the agent loop
-calls after every `IterationEnd` with the real context size for that
-iteration.
+transparently. The agent loop calls its `make_room()` before every request,
+and again when the provider refuses a request as too long.
 
 <!--
 name: test_auto_compact_store
@@ -446,9 +445,10 @@ async def main():
 asyncio.run(main())
 ```
 
-The threshold is read from `transport.model.context_window` via duck typing.
-It falls back to 128 000 if the transport has no `model` attribute. Pass
-`max_tokens` explicitly to override:
+The threshold is read from `transport.model.context_window` via duck typing,
+at every check, so switching models moves it. It falls back to 128 000 if the
+transport has no `model` attribute. Pass `threshold=None` to compact only when
+the provider refuses a request, or `max_tokens` explicitly to override:
 
 <!-- name: test_auto_compact_explicit_max_tokens -->
 ```python
@@ -464,7 +464,8 @@ store = AutoCompactStore(inner_store, transport, max_tokens=60_000)
 `AutoCompactStore` works with any `ContextStore` - `MemoryContextStore`,
 `SQLiteContextStore`, or custom implementations.  `fork()` returns an
 `AutoCompactStore` wrapping a fork of the inner store, preserving the same
-threshold and `keep_recent` settings.
+threshold and `keep_recent` settings. Pass `on_compacted` to be told about each
+compaction; `compact()` compacts on demand.
 
 ### How it works
 
@@ -474,12 +475,25 @@ threshold and `keep_recent` settings.
    because every transport normalises it to an inclusive total (see
    {doc}`models`). Read as the provider reports it, a cache-heavy Anthropic
    turn would look tiny. Compaction would then never fire.
-2. If `input_tokens > max_tokens`, `_do_compact()` fires.
-3. `_do_compact()` forks the inner store first, giving `compact_context` a
-   stable snapshot while the live store remains writable.
-4. After the (async) summarization agent returns, the live store is cleared
-   and repopulated with the compacted messages. Cumulative token counts are
-   preserved.
+2. Before the next request the loop calls `context.make_room()`. The store
+   estimates the request as the last reported `input_tokens` plus the messages
+   appended since (the assistant turn and its tool results), at three
+   characters per token, and compacts when the estimate passes `max_tokens`.
+3. If the provider still refuses the request as too long, the loop calls
+   `make_room(overflowed=True)`, which compacts whatever the estimate, and
+   sends the request once more.
+4. A compaction keeps the last `keep_recent` messages verbatim, fewer when
+   they alone would take more than 30 % of the window, and never separates a
+   tool call from its result. The older messages are rendered as a transcript
+   with long tool arguments and results clipped and summarised, in several
+   requests when the transcript would not fit in half the window. The user's
+   own messages from the summarised part, and tasks another agent delegated
+   (`compaction.TASK_SOURCES`), are kept word for word beside the summary, so
+   the task statement survives any number of compactions. The window here is
+   what the system prompt and tool schemas leave, as measured from the last
+   reported request. A failed summary is not retried until new messages arrive.
+5. The live store is cleared and repopulated with the compacted messages.
+   Cumulative token counts are preserved.
 
 ### `compact_context` - low-level function
 

@@ -30,6 +30,7 @@ _RUNTIME_KEYS = frozenset(
         "effort",
         "max_tokens",
         "max_iterations",
+        "compact_threshold",
         "debug",
         "agent_actions",
         "theme",
@@ -65,6 +66,7 @@ _CLI_OPTION_DESTINATIONS = {
     "--effort": "effort",
     "--max-tokens": "max_tokens",
     "--max-iterations": "max_iterations",
+    "--compact-threshold": "compact_threshold",
     "--debug": "debug",
     "--no-debug": "debug",
     "--agent-actions": "agent_actions",
@@ -159,6 +161,7 @@ class RuntimeSettings:
     effort: str | None = None
     max_tokens: int | None = None
     max_iterations: int | None = None
+    compact_threshold: float | None = None
     debug: bool | None = None
     agent_actions: str | None = None
     theme: str | None = None
@@ -173,6 +176,9 @@ class RuntimeSettings:
             effort=other.effort if other.effort is not None else self.effort,
             max_tokens=other.max_tokens if other.max_tokens is not None else self.max_tokens,
             max_iterations=other.max_iterations if other.max_iterations is not None else self.max_iterations,
+            compact_threshold=(
+                other.compact_threshold if other.compact_threshold is not None else self.compact_threshold
+            ),
             debug=other.debug if other.debug is not None else self.debug,
             agent_actions=other.agent_actions if other.agent_actions is not None else self.agent_actions,
             theme=other.theme if other.theme is not None else self.theme,
@@ -312,6 +318,7 @@ def apply_profile_to_args(args: Any, profile: ResolvedAgentProfile, explicit: fr
         "effort": settings.runtime.effort,
         "max_tokens": settings.runtime.max_tokens,
         "max_iterations": settings.runtime.max_iterations,
+        "compact_threshold": settings.runtime.compact_threshold,
         "debug": settings.runtime.debug,
         "agent_actions": settings.runtime.agent_actions,
         "theme": settings.runtime.theme,
@@ -520,6 +527,9 @@ def _parse_runtime(data: Mapping[str, object], source: Path, base_dir: Path) -> 
         raise AgentConfigError(f"{source}: runtime.temperature must be between 0 and 2")
     max_tokens = _optional_positive_int(data, "max_tokens", source, "runtime.max_tokens")
     max_iterations = _optional_positive_int(data, "max_iterations", source, "runtime.max_iterations")
+    compact_threshold = _optional_float(data, "compact_threshold", source, "runtime.compact_threshold")
+    if compact_threshold is not None and not 0 <= compact_threshold <= 1:
+        raise AgentConfigError(f"{source}: runtime.compact_threshold must be between 0 and 1")
     effort = _optional_string(data, "effort", source, "runtime.effort")
     if effort is not None and effort not in _EFFORT_VALUES:
         raise AgentConfigError(f"{source}: runtime.effort must be one of: {', '.join(sorted(_EFFORT_VALUES))}")
@@ -534,6 +544,7 @@ def _parse_runtime(data: Mapping[str, object], source: Path, base_dir: Path) -> 
         effort=effort,
         max_tokens=max_tokens,
         max_iterations=max_iterations,
+        compact_threshold=compact_threshold,
         debug=_optional_bool(data, "debug", source, "runtime.debug"),
         agent_actions=agent_actions,
         theme=theme,
@@ -747,6 +758,9 @@ def _environment_settings(values: Mapping[str, str], cwd: Path) -> ProfileSettin
     temperature = number("AXIO_REPL_TEMPERATURE")
     if temperature is not None and not 0 <= temperature <= 2:
         raise AgentConfigError("AXIO_REPL_TEMPERATURE must be between 0 and 2")
+    compact_threshold = number("AXIO_REPL_COMPACT_THRESHOLD")
+    if compact_threshold is not None and not 0 <= compact_threshold <= 1:
+        raise AgentConfigError("AXIO_REPL_COMPACT_THRESHOLD must be between 0 and 1")
     agent_actions = text("AXIO_REPL_AGENT_ACTIONS")
     if agent_actions is not None and agent_actions not in {"off", "on"}:
         raise AgentConfigError("AXIO_REPL_AGENT_ACTIONS must be 'off' or 'on'")
@@ -758,6 +772,7 @@ def _environment_settings(values: Mapping[str, str], cwd: Path) -> ProfileSettin
         effort=text("AXIO_REPL_EFFORT"),
         max_tokens=positive_int("AXIO_REPL_MAX_TOKENS"),
         max_iterations=positive_int("AXIO_REPL_MAX_ITERATIONS"),
+        compact_threshold=compact_threshold,
         debug=boolean("AXIO_REPL_DEBUG"),
         agent_actions=agent_actions,
         theme=theme,

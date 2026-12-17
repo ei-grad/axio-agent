@@ -47,7 +47,15 @@ from .events import (
     ToolUseStart,
     VideoOutput,
 )
-from .exceptions import GuardCrash, HandlerCrash, ProviderOutputLimitError, StreamError, ToolError
+from .exceptions import (
+    ContextOverflowError,
+    GuardCrash,
+    HandlerCrash,
+    ProviderOutputLimitError,
+    StreamError,
+    ToolError,
+    is_context_overflow,
+)
 from .instructions import LOAD_INSTRUCTION_TOOL, Instruction, InstructionState, LoadedInstruction
 from .messages import InputProvenance, Message
 from .models import Capability
@@ -310,6 +318,21 @@ def _refused_results(blocks: list[ToolUseBlock], stop_reason: StopReason | None)
         )
         for block in blocks
     ]
+
+
+def _is_context_overflow(exc: Exception) -> bool:
+    return isinstance(exc, ContextOverflowError) or (isinstance(exc, StreamError) and is_context_overflow(str(exc)))
+
+
+async def _make_room_after_overflow(context: ContextStore) -> bool:
+    try:
+        changed = await context.make_room(overflowed=True)
+    except Exception:  # noqa: BLE001 - the overflow is reported either way; this only loses the retry
+        logger.warning("Could not shrink the context after the provider refused it as too long", exc_info=True)
+        return False
+    if changed:
+        logger.warning("The request did not fit the context window; the history was compacted, retrying")
+    return changed
 
 
 def _carries_media(results: list[ToolResultBlock]) -> bool:
@@ -1300,53 +1323,68 @@ class Agent:
                         await hook(iteration)
                     tools = self._apply_tool_guards(await self._prepare_instructions())
                     system = self._effective_system()
+                    await context.make_room()
                 except Exception as exc:
                     yield Error(exception=exc)
                     yield SessionEndEvent(stop_reason=StopReason.error, total_usage=total_usage)
                     session_end_emitted = True
                     return
-                history = await context.get_history()
-                logger.info("Iteration %d, history length=%d", iteration, len(history))
-                effective_history = (
-                    [*history, self.last_iteration_message]
-                    if self.last_iteration_message and iteration == self.max_iterations
-                    else history
-                )
-                model = getattr(self.transport, "model", None)
-                model_caps = getattr(model, "capabilities", None)
-                if model_caps is not None and Capability.tool_use not in model_caps:
-                    active_tools: list[Tool[Any]] = []
-                else:
-                    active_tools = list(await self._select_tools(effective_history, tools))
-                self._iteration_tools = active_tools
+                overflow_retried = False
+                while True:
+                    history = await context.get_history()
+                    logger.info("Iteration %d, history length=%d", iteration, len(history))
+                    effective_history = (
+                        [*history, self.last_iteration_message]
+                        if self.last_iteration_message and iteration == self.max_iterations
+                        else history
+                    )
+                    model = getattr(self.transport, "model", None)
+                    model_caps = getattr(model, "capabilities", None)
+                    if model_caps is not None and Capability.tool_use not in model_caps:
+                        active_tools: list[Tool[Any]] = []
+                    else:
+                        active_tools = list(await self._select_tools(effective_history, tools))
+                    self._iteration_tools = active_tools
 
-                turn = _Turn()
-                output_guard = ProviderOutputGuard(
-                    self.provider_output_policy,
-                    effective_output_tokens=snapshot_output_token_limit(
-                        self.transport,
-                        effective_history,
-                        active_tools,
-                        system,
-                    ),
-                )
-                stream = self.transport.stream(effective_history, active_tools, system)
-                try:
-                    # `_consume` closes the stream in its `finally`, which runs only on close.
-                    # Left to the collector, a caller that walked away held the response open.
-                    async with aclosing(self._consume(stream, turn, context, output_guard)) as consumed:
-                        async for event in consumed:
-                            yield event
-                except Exception as exc:
-                    # The turn was billed for whatever it reported before it broke, and the caller
-                    # is owed that figure. Counted only below, a failure after IterationEnd told
-                    # them the turn was free.
-                    total_usage = total_usage + turn.usage
-                    logger.error("Transport error: %s", exc, exc_info=True)
-                    yield Error(exception=exc)
-                    yield SessionEndEvent(stop_reason=StopReason.error, total_usage=total_usage)
-                    session_end_emitted = True
-                    return
+                    turn = _Turn()
+                    output_guard = ProviderOutputGuard(
+                        self.provider_output_policy,
+                        effective_output_tokens=snapshot_output_token_limit(
+                            self.transport,
+                            effective_history,
+                            active_tools,
+                            system,
+                        ),
+                    )
+                    stream = self.transport.stream(effective_history, active_tools, system)
+                    try:
+                        # `_consume` closes the stream in its `finally`, which runs only on close.
+                        # Left to the collector, a caller that walked away held the response open.
+                        async with aclosing(self._consume(stream, turn, context, output_guard)) as consumed:
+                            async for event in consumed:
+                                yield event
+                    except Exception as exc:
+                        # The turn was billed for whatever it reported before it broke, and the
+                        # caller is owed that figure. Counted only below, a failure after
+                        # IterationEnd told them the turn was free.
+                        total_usage = total_usage + turn.usage
+                        # Retried only when the refusal came before any content: what the caller
+                        # already saw of a turn cannot be taken back.
+                        if (
+                            not overflow_retried
+                            and not turn.content
+                            and not turn.pending
+                            and _is_context_overflow(exc)
+                            and await _make_room_after_overflow(context)
+                        ):
+                            overflow_retried = True
+                            continue
+                        logger.error("Transport error: %s", exc, exc_info=True)
+                        yield Error(exception=exc)
+                        yield SessionEndEvent(stop_reason=StopReason.error, total_usage=total_usage)
+                        session_end_emitted = True
+                        return
+                    break
 
                 content = turn.content
                 stop_reason = turn.stop_reason

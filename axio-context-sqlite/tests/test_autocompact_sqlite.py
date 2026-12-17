@@ -70,6 +70,7 @@ class TestAutoCompactWithSQLite:
         store = AutoCompactStore(sqlite_store, transport, max_tokens=1, keep_recent=4)
 
         await store.add_context_tokens(2, 0)
+        await store.make_room()
 
         history = await sqlite_store.get_history()
         # 2 (summary pair) + 4 recent
@@ -91,6 +92,7 @@ class TestAutoCompactWithSQLite:
         store = AutoCompactStore(sqlite_store, transport, max_tokens=1, keep_recent=4)
 
         await store.add_context_tokens(2, 0)
+        await store.make_room()
 
         in_tok, out_tok = await sqlite_store.get_context_tokens()
         assert in_tok == 400_002
@@ -109,6 +111,7 @@ class TestAutoCompactWithSQLite:
 
         store = AutoCompactStore(sqlite_store, FailTransport(), max_tokens=1, keep_recent=4)
         await store.add_context_tokens(2, 0)
+        await store.make_room()
 
         history = await sqlite_store.get_history()
         assert len(history) == 14
@@ -128,31 +131,3 @@ class TestAutoCompactWithSQLite:
         await forked.append(_msg(text="extra"))
         assert len(await store.get_history()) == 6
         assert len(await forked.get_history()) == 7
-
-    async def test_compact_uses_fork_as_snapshot(self, sqlite_store: SQLiteContextStore) -> None:
-        """compact_context receives a fork of the store, not the live store itself."""
-        for i in range(14):
-            role = "user" if i % 2 == 0 else "assistant"
-            await sqlite_store.append(_msg(role, f"msg-{i}"))
-
-        seen_session_ids: list[str] = []
-
-        import axio.compaction as _mod
-
-        original = _mod.compact_context
-
-        async def _capturing(ctx, transport, **kw):  # type: ignore[no-untyped-def]
-            seen_session_ids.append(ctx.session_id)
-            return await original(ctx, StubTransport([make_text_response("summary")]), **kw)
-
-        _mod.compact_context = _capturing  # type: ignore[assignment]
-        try:
-            store = AutoCompactStore(
-                sqlite_store, StubTransport([make_text_response("summary")]), max_tokens=1, keep_recent=4
-            )
-            await store.add_context_tokens(2, 0)
-        finally:
-            _mod.compact_context = original
-
-        assert len(seen_session_ids) == 1
-        assert seen_session_ids[0] != sqlite_store.session_id

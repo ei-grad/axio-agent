@@ -37,6 +37,7 @@ from axio import background, notify
 from axio._asyncio import CancellationCause, cancel_task_once, cancel_tasks_bounded
 from axio.agent import Agent, ToolDispatch
 from axio.blocks import TextBlock, ToolUseBlock
+from axio.compaction import AutoCompactStore, CompactionReport
 from axio.context import ContextStore, MemoryContextStore
 from axio.effort import EFFORT_LEVELS, EffortRuntime, EffortState
 from axio.events import (
@@ -3691,6 +3692,30 @@ async def _session_journal(
 # ── Main ─────────────────────────────────────────────────────────────
 
 
+def _compaction_notice(report: CompactionReport) -> str:
+    why = {
+        "threshold": "the history neared the context window",
+        "overflow": "the provider refused the request as too long",
+        "manual": "/compact",
+    }[report.reason]
+    return (
+        f"[context compacted ({why}): {report.messages_before} messages, ~{report.estimated_tokens_before:,} tokens"
+        f" -> {report.messages_after} messages, ~{report.estimated_tokens_after:,} tokens]"
+    )
+
+
+def _context_share(value: str) -> float:
+    import argparse
+
+    try:
+        share = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+    if not 0 <= share <= 1:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return share
+
+
 def _build_argument_parser() -> Any:
     import argparse
 
@@ -3730,6 +3755,15 @@ def _build_argument_parser() -> Any:
     parser.add_argument("--effort", default=None, help=f"Effort level: default, {', '.join(EFFORT_LEVELS)}")
     parser.add_argument("--max-tokens", type=int, default=None, help="Max output tokens")
     parser.add_argument("--max-iterations", type=int, default=1000)
+    parser.add_argument(
+        "--compact-threshold",
+        type=_context_share,
+        default=0.75,
+        help=(
+            "Summarise older history once a request would fill this share of the model's context"
+            " window; 0 summarises only when the provider refuses a request as too long (default: 0.75)"
+        ),
+    )
     debug_group = parser.add_mutually_exclusive_group()
     debug_group.add_argument("--debug", dest="debug", action="store_true", help="Log request/response bodies")
     debug_group.add_argument("--no-debug", dest="debug", action="store_false", help="Disable request/response logging")
@@ -4350,7 +4384,14 @@ async def main() -> None:
         )
         workspace_instructions.bind(agent)
         tool_plugins.bind(agent)
-        ctx = ObservedContextStore(MemoryContextStore(), event_hub)
+        compact_threshold = args.compact_threshold or None
+
+        def _compacting(store: ContextStore, compaction_transport: Any) -> AutoCompactStore:
+            # Outside the observed store, so the rewritten history reaches the journal.
+            return AutoCompactStore(store, compaction_transport, threshold=compact_threshold)
+
+        observed_ctx = ObservedContextStore(MemoryContextStore(), event_hub)
+        ctx = _compacting(observed_ctx, transport)
         set_session_event_hub(event_hub)
         parent_peer_id: str | None = None
 
@@ -4419,7 +4460,7 @@ async def main() -> None:
                 run_id=main_run_id,
                 context_id=ctx.session_id,
             )
-            ctx.bind_identity(recovery_identity)
+            observed_ctx.bind_identity(recovery_identity)
             await ctx.append_many(list(recovery.messages))
 
         def _command_configuration(command_name: str) -> object:
@@ -4444,8 +4485,12 @@ async def main() -> None:
             *,
             foreground: bool,
         ) -> tuple[Agent, ContextStore]:
-            child_ctx = await ctx.fork() if inherit_context else ObservedContextStore(MemoryContextStore(), event_hub)
             child_transport = _clone_transport_for_spawn(agent.transport)
+            child_ctx = (
+                await ctx.fork(transport=child_transport)
+                if inherit_context
+                else _compacting(ObservedContextStore(MemoryContextStore(), event_hub), child_transport)
+            )
             child_tools = _clone_tools_for_child(agent.tools, foreground=foreground)
             child_system = _build_runtime_system_prompt(
                 tool_root,
@@ -4625,6 +4670,11 @@ async def main() -> None:
             effective_username=effective_username,
         )
         deferred_tools.set_dispatch_deferred_handler(renderer.defer_tool_calls)
+
+        async def _notice_compaction(report: CompactionReport) -> None:
+            await renderer.notice(_compaction_notice(report))
+
+        ctx.on_compacted = _notice_compaction
         startup_notices: list[str] = []
         if mcp_servers is not None and mcp_servers.configured:
             startup_notices.append(mcp_servers.describe())
@@ -5088,6 +5138,7 @@ async def main() -> None:
                 "/agent-focus",
                 "/agent-interrupt",
                 "/agent-stop",
+                "/compact",
                 "/mcp",
                 "/skills",
                 *(["/account", "/login", "/logout"] if account_commands is not None else []),
@@ -5129,6 +5180,10 @@ async def main() -> None:
                     return True, False
                 if lowered == "/mcp" or lowered.startswith("/mcp "):
                     await _mcp_command(user_input[len("/mcp") :].strip())
+                    return True, False
+                if lowered == "/compact":
+                    if await ctx.compact() is None:
+                        _command_print("Nothing to compact: the history is too short, or the summary failed.")
                     return True, False
                 if lowered == "/skills" or lowered.startswith("/skills "):
                     skills = await _run_skills_command(
@@ -5265,6 +5320,7 @@ async def main() -> None:
                     "/agent-focus",
                     "/agent-interrupt",
                     "/agent-stop",
+                    "/compact",
                     "/mcp",
                     "/skills",
                     *(("/account", "/login", "/logout") if account_commands is not None else ()),

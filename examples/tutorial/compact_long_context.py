@@ -273,11 +273,18 @@ async def demonstrate_compaction() -> None:
     )
 
     await context.add_context_tokens(input_tokens=101, output_tokens=7)
+    assert await context.make_room()
 
     history = await context.get_history()
     assert len(history) == 6
-    assert history[0].content == [
-        TextBlock(text="Earlier discussion concerned README.md.")
+    summary, *user_messages = history[0].content
+    assert isinstance(summary, TextBlock)
+    assert "Earlier discussion concerned README.md." in summary.text
+    # The user's own messages from the summarised part are carried over word for word.
+    assert user_messages == [
+        original[0].content[0],
+        original[2].content[0],
+        original[4].content[0],
     ]
     assert history[-4:] == original[-4:]
     assert await context.get_context_tokens() == (101, 7)

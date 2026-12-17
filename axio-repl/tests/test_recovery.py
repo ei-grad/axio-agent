@@ -9,6 +9,7 @@ from axio.blocks import ProviderBlock, ReasoningBlock, TextBlock, ToolUseBlock
 from axio.events import ReasoningDelta, Refusal, TextDelta, ToolInputDelta, ToolOutputDelta, ToolUseStart
 from axio.messages import InputProvenance, Message
 from axio_tools_agents.runtime import (
+    ContextCleared,
     EditorSnapshot,
     InputBuffered,
     InputClaimed,
@@ -87,6 +88,21 @@ async def test_resume_accepts_legacy_events_jsonl_schema_v1(tmp_path: Path) -> N
 
     assert recovered.source_session_id == "legacy-source"
     assert recovered.messages == (message,)
+
+
+async def test_recovery_restores_the_history_a_compaction_left(tmp_path: Path) -> None:
+    """A resumed session continues from the compacted history, not from both versions of it."""
+    journal = await SessionJournal.open(session_id="compacted", root=tmp_path)
+    await _publish_message(journal, Message(role="user", content=[TextBlock(text="the task")]), 1, "turn")
+    await _publish_message(journal, Message(role="assistant", content=[TextBlock(text="old work")]), 2, "turn")
+    await _publish_event(journal, "context_cleared", ContextCleared(), 3, "turn")
+    summary = Message(role="user", content=[TextBlock(text="summary of the old work"), TextBlock(text="the task")])
+    await _publish_message(journal, summary, 4, "turn")
+    await journal.close()
+
+    recovered = materialize_recovery(journal.semantic_path)
+
+    assert recovered.messages == (summary,)
 
 
 async def test_recovery_preserves_provider_replay_blocks_and_signatures(tmp_path: Path) -> None:

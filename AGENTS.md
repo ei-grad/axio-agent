@@ -550,9 +550,9 @@ the other optional operations when the backend supports them; `clear()` raises `
 while `fork()` returns an independent `MemoryContextStore` copy.
 The other concrete defaults include `session_id`, `set_context_tokens()`, `get_context_tokens()`, `list_sessions()`, `add_context_tokens()`, `from_history()`, and `from_context()`.
 
-There is no `compact()` on `ContextStore`. Compaction lives in `axio/compaction.py`, as `compact_context()` and `AutoCompactStore`. `AutoCompactStore` is a wrapper store that summarises once usage passes 75 % of `transport.model.context_window` (128 000 where the transport has no `model`).
+Compaction lives in `axio/compaction.py`, as `compact_messages()`, `compact_context()` and `AutoCompactStore`. `AutoCompactStore` is a wrapper store that summarises the older history once the next request is estimated to pass 75 % of `transport.model.context_window` (128 000 where the transport has no `model`), and again when the provider refuses a request as too long.
 
-The one method a store must not silently drop is `add_context_tokens()`. The agent calls it after every `IterationEnd`. `AutoCompactStore` fires from it.
+Two methods a wrapping store must delegate rather than inherit. `add_context_tokens()`: the agent calls it after every `IterationEnd`, and `AutoCompactStore` sizes the next request from it. `make_room()`: the agent calls it before every request, and with `overflowed=True` after a `ContextOverflowError` (or a `StreamError` whose text `is_context_overflow()` recognises), retrying the request once when it returns `True`. The inherited `make_room()` does nothing.
 
 **Implementations**:
 - `MemoryContextStore` - in-process, ephemeral storage

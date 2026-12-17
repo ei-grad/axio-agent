@@ -46,6 +46,7 @@ defaults:
   model: global-model
   runtime:
     max_iterations: 25
+    compact_threshold: 0.6
     debug: false
   sandbox:
     backend: auto
@@ -98,6 +99,7 @@ sandbox:
     assert profile.settings.transport.base_url == "http://127.0.0.1:18080/v1"
     assert profile.settings.model == "env-model"
     assert profile.settings.runtime.max_iterations == 25
+    assert profile.settings.runtime.compact_threshold == 0.6
     assert profile.settings.runtime.max_tokens == 4096
     assert profile.settings.runtime.debug is True
     assert profile.settings.sandbox.backend == "docker"
@@ -503,6 +505,7 @@ sandbox:
         ({"AXIO_REPL_DEBUG": "maybe"}, "must be a boolean"),
         ({"AXIO_REPL_MAX_ITERATIONS": "0"}, "must be a positive integer"),
         ({"AXIO_REPL_TEMPERATURE": "3"}, "must be between 0 and 2"),
+        ({"AXIO_REPL_COMPACT_THRESHOLD": "1.5"}, "must be between 0 and 1"),
         ({"AXIO_REPL_TRANSPORT_API_KEY_ENV": "BAD-NAME"}, "valid environment variable"),
         ({"AXIO_REPL_TRANSPORT_BASE_URL": "http://localhost:bad/v1"}, "valid port"),
         ({"AXIO_REPL_TOOLS": "shell,,read_file"}, "comma-separated list"),

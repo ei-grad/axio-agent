@@ -39,6 +39,7 @@ from .events import (
     VideoOutput,
 )
 from .exceptions import (
+    ContextOverflowError,
     GuardCrash,
     GuardError,
     HandlerCrash,
@@ -87,6 +88,7 @@ __all__ = [
     "Error",
     "Field",
     "FieldInfo",
+    "ContextOverflowError",
     "GuardCrash",
     "GuardError",
     "HandlerCrash",

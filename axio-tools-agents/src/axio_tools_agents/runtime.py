@@ -541,11 +541,29 @@ class ObservedContextStore(ContextStore):
     async def get_context_tokens(self) -> tuple[int, int]:
         return await self._store.get_context_tokens()
 
+    async def add_context_tokens(self, input_tokens: int, output_tokens: int) -> None:
+        await self._store.add_context_tokens(input_tokens, output_tokens)
+
+    async def make_room(self, *, overflowed: bool = False) -> bool:
+        return await self._store.make_room(overflowed=overflowed)
+
     async def close(self) -> None:
         await self._store.close()
 
     async def list_sessions(self) -> list[SessionInfo]:
         return await self._store.list_sessions()
+
+
+def _observed_store(context: ContextStore) -> ObservedContextStore | None:
+    """The observed store *context* is or wraps, followed through each wrapper's ``wrapped``."""
+    seen: set[int] = set()
+    current: object = context
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ObservedContextStore):
+            return current
+        seen.add(id(current))
+        current = getattr(current, "wrapped", None)
+    return None
 
 
 async def observe_agent_turn(
@@ -559,8 +577,8 @@ async def observe_agent_turn(
 ) -> TurnOutcome:
     """Consume a complete turn and derive its outcome after the iterator closes."""
 
-    if isinstance(context, ObservedContextStore):
-        context.bind_identity(identity)
+    if (observed := _observed_store(context)) is not None:
+        observed.bind_identity(identity)
     identity_token = _current_turn_identity.set(identity)
     try:
         return await _observe_agent_turn_current(
@@ -597,8 +615,8 @@ async def observe_agent_turn_messages(
             raise ValueError("source_input_ids must align with messages")
         if any(source_input_id == "" for source_input_id in captured_input_ids):
             raise ValueError("source_input_ids must not contain empty strings")
-    if isinstance(context, ObservedContextStore):
-        context.bind_identity(identity)
+    if (observed := _observed_store(context)) is not None:
+        observed.bind_identity(identity)
     identity_token = _current_turn_identity.set(identity)
     input_ids_token = _initial_message_input_ids.set(captured_input_ids)
     try:
@@ -637,6 +655,7 @@ async def _observe_agent_turn_current(
     provenance: InputProvenance | None = None,
 ) -> TurnOutcome:
     history_boundary = len(await context.get_history())
+    compactions_at_start = getattr(context, "compaction_count", 0)
     await hub.publish_for(identity, TurnStarted(prompt=prompt))
     stream = (
         agent.run_stream(prompt, context, provenance=provenance)
@@ -687,10 +706,13 @@ async def _observe_agent_turn_current(
     if cancelled is not None:
 
         async def finalize_cancelled_turn() -> None:
+            # A compaction during the turn rewrote the history, so the index taken at its start
+            # no longer marks where the turn's messages begin.
+            compacted = getattr(context, "compaction_count", 0) != compactions_at_start
             await _commit_partial_text(
                 context,
                 "".join(current_iteration_text),
-                history_boundary=history_boundary,
+                history_boundary=0 if compacted else history_boundary,
             )
             await hub.publish_for(
                 identity,

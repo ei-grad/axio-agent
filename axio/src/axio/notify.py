@@ -19,7 +19,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 NOTIFY_MAX_CHARS = 4000
 
@@ -48,6 +50,7 @@ class _Bucket:
 
 _buckets: dict[str | None, _Bucket] = {}
 _resolver: OwnerResolver | None = None
+_detached_owner: ContextVar[str | None] = ContextVar("axio_notify_detached_owner", default=None)
 
 
 def set_owner_resolver(resolver: OwnerResolver | None) -> None:
@@ -58,7 +61,25 @@ def set_owner_resolver(resolver: OwnerResolver | None) -> None:
 
 def current_owner() -> str | None:
     """Owner of the current execution context, ``None`` when nothing resolves it."""
+    if (detached := _detached_owner.get()) is not None:
+        return detached
     return _resolver() if _resolver is not None else None
+
+
+@contextmanager
+def detached() -> Iterator[None]:
+    """Run an agent that works for another one without taking that agent's notifications.
+
+    Inside, :func:`current_owner` names a fresh owner nobody addresses, so a helper agent
+    (a summarizer, say) started in the caller's context drains nothing of the caller's.
+    """
+    owner = f"detached-{uuid4().hex}"
+    token = _detached_owner.set(owner)
+    try:
+        yield
+    finally:
+        _detached_owner.reset(token)
+        discard(owner)
 
 
 def _bucket(owner: str | None) -> _Bucket:

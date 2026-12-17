@@ -148,7 +148,7 @@ class TestContextCompaction:
         transport = StubTransport([make_text_response("Summary.")] * 10)
         store = AutoCompactStore(MemoryContextStore(), transport, keep_recent=1)
 
-        with patch("axio.compaction.compact_context", new_callable=AsyncMock) as mock_compact:
+        with patch("axio.compaction.compact_messages", new_callable=AsyncMock) as mock_compact:
             mock_compact.return_value = []
 
             for i in range(3):
@@ -156,6 +156,7 @@ class TestContextCompaction:
                 await store.append(msg)
 
             await store.add_context_tokens(input_tokens=100_000, output_tokens=0)
+            await store.make_room()
             assert mock_compact.called
 
     async def test_compact_keeps_recent_messages(self, mock_model_spec: ModelSpec) -> None:
@@ -170,6 +171,7 @@ class TestContextCompaction:
         assert len(messages) == 5
 
         await store.add_context_tokens(input_tokens=100_000, output_tokens=0)
+        await store.make_room()
         messages_after = await store.get_history()
         assert len(messages_after) >= 2
 
