@@ -24,6 +24,7 @@ axio-chatgpt = "axio_transport_openai.cli:main"
 [project.entry-points."axio.transport"]
 chatgpt = "axio_transport_openai:ChatGPTTransport"
 openai = "axio_transport_openai:OpenAITransport"
+openai-stateful = "axio_transport_openai.stateful:StatefulResponsesTransport"
 nebius = "axio_transport_openai.nebius:NebiusTransport"
 openrouter = "axio_transport_openai.openrouter:OpenRouterTransport"
 openai-custom = "axio_transport_openai.custom:OpenAICompatibleTransport"

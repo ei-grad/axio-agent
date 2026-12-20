@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal, Self
@@ -777,6 +777,10 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
     async def _parse_responses(self, resp: aiohttp.ClientResponse) -> AsyncIterator[StreamEvent]:
         """Read one Responses stream. The vocabulary lives in axio-responses."""
         turn = Responses(status=resp.status, request_id=request_id(resp.headers))
+        async for event in self._read_responses(resp, turn):
+            yield event
+
+    async def _read_responses(self, resp: aiohttp.ClientResponse, turn: Responses) -> AsyncIterator[StreamEvent]:
         try:
             async for made in turn.over(resp.content.iter_any(), until="[DONE]"):
                 yield made
@@ -906,20 +910,28 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
     def stream(self, messages: list[Message], tools: list[Tool[Any]], system: str) -> AsyncIterator[StreamEvent]:
         return self._do_stream(messages, tools, system)
 
-    async def _do_stream(
-        self, messages: list[Message], tools: list[Tool[Any]], system: str
-    ) -> AsyncIterator[StreamEvent]:
+    def _do_stream(self, messages: list[Message], tools: list[Tool[Any]], system: str) -> AsyncIterator[StreamEvent]:
+        payload = self.build_payload(messages, tools, system)
+        return self._post_stream(payload, len(messages), len(tools), self._parse_sse)
+
+    async def _post_stream(
+        self,
+        payload: dict[str, Any],
+        message_count: int,
+        tool_count: int,
+        parse: Callable[[aiohttp.ClientResponse], AsyncIterator[StreamEvent]],
+    ) -> AsyncGenerator[StreamEvent, None]:
         assert self.session is not None, "session is required for streaming"
         url = f"{self.base_url.rstrip('/')}/{self._path()}"
-        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        payload = self.build_payload(messages, tools, system)
-
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         logger.info(
             "POST %s model=%s messages=%d tools=%d",
             url,
             self.model.id,
-            len(messages),
-            len(tools),
+            message_count,
+            tool_count,
         )
 
         if logger.getEffectiveLevel() <= logging.DEBUG:
@@ -935,7 +947,7 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
             try:
                 async with self.session.post(url, json=payload, headers=headers) as resp:
                     if resp.status == 200:
-                        async for event in self._parse_sse(resp):
+                        async for event in parse(resp):
                             sent = True
                             yield event
                         return

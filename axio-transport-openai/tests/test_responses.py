@@ -20,6 +20,7 @@ from axio.types import StopReason
 
 from axio_transport_openai import OpenAITransport
 from axio_transport_openai.responses import _convert_messages
+from axio_transport_openai.stateful import StatefulResponsesTransport
 
 _REASONING = ModelSpec(
     id="gpt-5.6",
@@ -413,7 +414,8 @@ def test_active_model_round_trips() -> None:
 
 
 @pytest.mark.asyncio
-async def test_agent_tool_round_trip_uses_responses_items() -> None:
+@pytest.mark.parametrize("stateful", [False, True])
+async def test_agent_tool_round_trip_uses_responses_items(stateful: bool) -> None:
     first = _FakeResponse(
         [
             {
@@ -429,7 +431,7 @@ async def test_agent_tool_round_trip_uses_responses_items() -> None:
             },
             {
                 "type": "response.completed",
-                "response": {"status": "completed", "output": [{"type": "function_call"}]},
+                "response": {"id": "resp_tool", "status": "completed", "output": [{"type": "function_call"}]},
             },
         ]
     )
@@ -443,17 +445,19 @@ async def test_agent_tool_round_trip_uses_responses_items() -> None:
         ]
     )
     session = _FakeSession([first, second])
-    transport = _transport(session=session)
+    transport = _stateful(session) if stateful else _transport(session=session)
     agent = Agent(system="system", transport=transport, tools=[Tool[Any](name="echo", handler=_echo)])
 
     result = await agent.run("go", MemoryContextStore())
 
     assert result == "done"
-    assert session.paths == [
-        "https://api.openai.com/v1/responses",
-        "https://api.openai.com/v1/responses",
-    ]
+    endpoint = "http://proxy.test/v1/responses" if stateful else "https://api.openai.com/v1/responses"
+    assert session.paths == [endpoint, endpoint]
     second_input = session.payloads[1]["input"]
+    if stateful:
+        assert session.payloads[1]["previous_response_id"] == "resp_tool"
+        assert second_input == [{"type": "function_call_output", "call_id": "call-1", "output": "hello"}]
+        return
     assert any(item.get("type") == "function_call" for item in second_input)
     assert any(item.get("type") == "function_call_output" and item["output"] == "hello" for item in second_input)
 
@@ -476,3 +480,62 @@ async def test_agent_returns_refusal_text() -> None:
     result = await agent.run("go", MemoryContextStore())
 
     assert result == "I cannot help with that."
+
+
+def _stateful(session: Any) -> StatefulResponsesTransport:
+    return StatefulResponsesTransport(base_url="http://proxy.test/v1", session=session, max_retries=1)
+
+
+def _answer(response_id: str, text: str) -> _FakeResponse:
+    return _FakeResponse(
+        [
+            {"type": "response.output_text.delta", "delta": text},
+            {"type": "response.completed", "response": {"id": response_id, "status": "completed"}},
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_stateful_agent_sends_only_new_input_until_history_changes() -> None:
+    session = _FakeSession([_answer("r1", "one"), _answer("r2", "two"), _answer("r3", "three"), _answer("r4", "four")])
+    transport = _stateful(session)
+    agent = Agent(system="system", transport=transport)
+    context = MemoryContextStore()
+    for prompt in ("first", "second", "third"):
+        await agent.run(prompt, context)
+    assert session.paths == ["http://proxy.test/v1/responses"] * 3
+    first, second, third = session.payloads
+    assert first["store"] is True and "previous_response_id" not in first
+    for request, previous, prompt in [(second, "r1", "second"), (third, "r2", "third")]:
+        assert request["previous_response_id"] == previous
+        assert request["instructions"] == first["instructions"]
+        assert len(request["input"]) == 1
+        assert request["input"][0]["role"] == "user"
+        assert any(part["text"].endswith(prompt) for part in request["input"][0]["content"])
+
+    history = await context.get_history()
+    history[-1] = Message(role="assistant", content=[TextBlock(text="edited")])
+    history.append(Message(role="user", content=[TextBlock(text="again")]))
+    async for _ in transport.stream(history, [], "system"):
+        pass
+    assert "previous_response_id" not in session.payloads[-1]
+    assert session.payloads[-1]["input"][-2]["content"] == "edited"
+
+
+@pytest.mark.asyncio
+async def test_expired_response_replays_history_once() -> None:
+    class Expired(_FakeResponse):
+        async def text(self) -> str:
+            return json.dumps({"error": {"code": "previous_response_not_found"}})
+
+    expired = Expired([])
+    expired.status = 404
+    session = _FakeSession([_answer("r1", "one"), expired, _answer("r2", "two")])
+    agent = Agent(system="system", transport=_stateful(session))
+    context = MemoryContextStore()
+    await agent.run("first", context)
+    assert await agent.run("second", context) == "two"
+    first, delta, replay = session.payloads
+    assert delta["previous_response_id"] == "r1"
+    assert "previous_response_id" not in replay
+    assert replay["input"] == [*first["input"], {"role": "assistant", "content": "one"}, *delta["input"]]

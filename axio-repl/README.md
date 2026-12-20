@@ -497,6 +497,24 @@ The subscription transports `chatgpt` and `antigravity` are never auto-selected:
 start with `--transport chatgpt` (or `antigravity`), sign in when asked, and use
 `/account [ID]` and `/logout` in the session.
 
+### Stateful Responses
+
+Select `openai-stateful` explicitly for a server that supports storing responses
+and continuing them by ID. For example, with a local proxy on port 8080:
+
+```bash
+axio-repl --transport openai-stateful --transport-base-url http://127.0.0.1:8080/v1 --model MODEL_ID
+```
+
+Replace `MODEL_ID` with the model served by the proxy. For authentication, pass
+`--transport-api-key-env NAME` with the name of the variable holding the server key.
+
+This transport sends `store: true`. The server can retain prompts, replies and tool
+results. When the history matches the last completed response, subsequent requests
+carry `previous_response_id` and only new input items. Instructions and tool
+definitions are sent on each request. The ID stays in memory. A restart, edited
+history or an expired ID causes a full history upload.
+
 ## Capability-Aware System Prompt
 
 The system prompt adapts based on the selected model's declared capabilities:
