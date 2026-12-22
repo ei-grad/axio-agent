@@ -1,7 +1,7 @@
 # TODO
 
-Open design questions. Each entry states the problem and what makes it
-non-obvious, not a chosen solution.
+Open design questions and known gaps. Each entry states the problem and what
+makes it non-obvious, not a chosen solution.
 
 ## Host identity passthrough into the sandbox
 
@@ -28,3 +28,28 @@ Points to settle:
   is the cheap option and needs the transport and model id, which the REPL knows.
 - Whether a credential is mounted for the whole session or brokered per
   operation.
+
+## Context compaction gaps
+
+Known gaps in `axio.compaction` and its REPL wiring:
+
+- `/compact` is awaited directly in the REPL command handler rather than run
+  as a turn, so Esc does not interrupt a slow or hung summary request.
+- The summary request's token usage is not added to the session's usage and
+  cost totals.
+- `is_context_overflow` knows the llama.cpp, OpenAI/vLLM and Anthropic error
+  texts only. Other providers' overflow errors (Gemini among them) are reported
+  as plain errors, without the compact-and-retry path; the pre-request
+  threshold still applies to them.
+- A compaction is journaled as `ContextCleared` followed by one
+  `MessageCommitted` per message, and the records are not written atomically.
+  A crash between them leaves recovery with a truncated history.
+
+## Repeated identical tool calls
+
+A model can loop on the same tool call with the same arguments: one local run
+repeated an identical shell command 67 times until the context overflowed.
+Compaction keeps such a run alive until its timeout without changing its
+course. What is unclear is the response: telling the model it is repeating
+itself, refusing the call, or ending the turn, and after how many repeats, given
+that polling the same command can be legitimate.
